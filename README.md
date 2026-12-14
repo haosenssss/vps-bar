@@ -1,8 +1,6 @@
-<img src="docs/icon.png" width="112" alt="">
-
-# VPS Bar
-
-**All your servers, one glance away.**
+<p align="center"><img src="docs/icon.png" width="128" alt=""></p>
+<h1 align="center">VPS Bar</h1>
+<p align="center"><b>All your servers, one glance away.</b></p>
 
 VPS Bar lives in your Mac's menu bar. Hover, and every server is there: CPU, memory, disk and traffic. Click one to see its last hour, day or week. If something goes wrong while you are away, Telegram tells you.
 
