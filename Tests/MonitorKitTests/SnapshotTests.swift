@@ -6,8 +6,10 @@ import Testing
 
 private struct SampleHub: HubReading {
     var list: [MonitoredHost]
+    var isSlow = false
     func hosts() async throws -> [MonitoredHost] { list }
     func history(hostID: String, range: TimeRange) async throws -> [Sample] {
+        if isSlow { try await Task.sleep(for: .seconds(60)) }
         let count = Int(range.length / range.interval)
         return (0..<count).filter { !(30...38).contains($0) }.map { index in
             let wave = abs(sin(Double(index) * 1.7) * sin(Double(index) * 0.4))
@@ -63,8 +65,8 @@ private func host(_ name: String, _ cpu: Double, _ memory: Double, _ disk: Doubl
         return HubController(store: store, manager: HubManager(ssh: SSH(configFile: folder.appending(path: "config").path())), backups: BackupFolder(url: folder.appending(path: "backups")), defaults: defaults) { Strings(language) }
     }
 
-    private func drawPanel(_ hosts: [MonitoredHost], _ name: String, expand: String? = nil, dark: Bool = false, language: Language = .english, palette: Palette = .clay, height: CGFloat = 640) async throws -> CGFloat {
-        let store = MonitorStore(hub: SampleHub(list: hosts))
+    private func drawPanel(_ hosts: [MonitoredHost], _ name: String, expand: String? = nil, dark: Bool = false, language: Language = .english, palette: Palette = .clay, height: CGFloat = 640, isSlow: Bool = false) async throws -> CGFloat {
+        let store = MonitorStore(hub: SampleHub(list: hosts, isSlow: isSlow))
         await store.refresh()
         if let expand { store.toggle(expand) }
         var reported: CGFloat = 0
@@ -80,6 +82,12 @@ private func host(_ name: String, _ cpu: Double, _ memory: Double, _ disk: Doubl
         _ = try await drawPanel(two, "overview")
         _ = try await drawPanel([host("tokyo", 2, 21, 34), host("paris", 91, 72, 55, alert: true)], "expanded", expand: "paris")
         _ = try await drawPanel([host("tokyo", 2, 21, 34), host("paris", 1, 25, 55, status: .down)], "offline-zh", expand: "tokyo", dark: true, language: .chinese, palette: .plum)
+    }
+
+    @Test func loadingDoesNotChangeTheHeight() async throws {
+        let loading = try await drawPanel([host("tokyo", 2, 21, 34)], "loading", expand: "tokyo", isSlow: true)
+        let loaded = try await drawPanel([host("tokyo", 2, 21, 34)], "loaded", expand: "tokyo")
+        #expect(loading == loaded && loaded > 300)
     }
 
     @Test func manyHostsScrollInsideTheScreen() async throws {

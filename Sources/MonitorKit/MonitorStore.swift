@@ -18,7 +18,9 @@ final class MonitorStore {
     private(set) var isPanelOpen = false
     private(set) var expandedID: String?
     private(set) var range = TimeRange.day
-    private(set) var history = History.loading
+    /// The curves of the open host. All ranges are loaded together, so switching between them does not wait.
+    private var histories: [TimeRange: History] = [:]
+    var history: History { histories[range] ?? .loading }
 
     private var hub: (any HubReading)?
     private var failures = 0
@@ -81,14 +83,10 @@ final class MonitorStore {
 
     func toggle(_ hostID: String) {
         expandedID = expandedID == hostID ? nil : hostID
-        history = .loading
+        histories = [:]
     }
 
-    func select(_ newRange: TimeRange) {
-        guard newRange != range else { return }
-        range = newRange
-        history = .loading
-    }
+    func select(_ newRange: TimeRange) { range = newRange }
 
     func refresh() async {
         guard let hub else { return }
@@ -111,16 +109,21 @@ final class MonitorStore {
 
     func loadHistory() async {
         guard let hub, let hostID = expandedID else { return }
-        let requestedRange = range
-        let result: History
-        do {
-            result = .loaded(try await hub.history(hostID: hostID, range: requestedRange))
-        } catch {
-            NSLog("History failed: \(error)")
-            result = .failed
+        await withTaskGroup(of: (TimeRange, [Sample]?).self) { group in
+            for range in TimeRange.allCases {
+                group.addTask {
+                    do { return (range, try await hub.history(hostID: hostID, range: range)) } catch {
+                        NSLog("History failed: \(error)")
+                        return (range, nil)
+                    }
+                }
+            }
+            for await (range, samples) in group {
+                // The user may have opened another host while this was loading.
+                guard !Task.isCancelled, hostID == expandedID else { return }
+                // A failed update keeps the last curve.
+                if let samples { histories[range] = .loaded(samples) } else if histories[range] == nil { histories[range] = .failed }
+            }
         }
-        // The user may have opened another host or range while this was loading.
-        guard !Task.isCancelled, hostID == expandedID, requestedRange == range else { return }
-        history = result
     }
 }

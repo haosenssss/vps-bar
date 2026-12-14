@@ -24,7 +24,7 @@ struct HostRow: View {
                 .accessibilityAddTraits(isExpanded ? .isSelected : [])
             if isExpanded { HostDetail(host: host, store: store, preferences: preferences, now: now) }
         }
-        .task(id: isExpanded ? store.range : nil) { if isExpanded { await store.loadHistory() } }
+        .task(id: isExpanded) { if isExpanded { await store.loadHistory() } }
     }
 
     private var overview: some View {
@@ -120,7 +120,7 @@ struct HostDetail: View {
         VStack(alignment: .leading, spacing: 10) {
             SegmentedChoice(values: TimeRange.allCases, selection: store.range, title: strings.name, select: store.select)
             switch store.history {
-            case .loading: ProgressView().controlSize(.small).frame(maxWidth: .infinity, minHeight: 60)
+            case .loading: placeholder { ProgressView().controlSize(.small) }
             case .failed: message(strings.historyFailed)
             case .loaded(let samples) where samples.isEmpty: message(strings.noHistory)
             case .loaded(let samples): charts(samples)
@@ -130,7 +130,12 @@ struct HostDetail: View {
     }
 
     private func message(_ text: String) -> some View {
-        Text(text).font(.poppins(11.5)).foregroundStyle(Theme.muted).frame(maxWidth: .infinity, minHeight: 60)
+        placeholder { Text(text).font(.poppins(11.5)).foregroundStyle(Theme.muted) }
+    }
+
+    /// As high as the charts, so the panel does not jump when they appear.
+    private func placeholder(@ViewBuilder _ content: () -> some View) -> some View {
+        charts([]).hidden().overlay(content: content)
     }
 
     private func charts(_ samples: [Sample]) -> some View {

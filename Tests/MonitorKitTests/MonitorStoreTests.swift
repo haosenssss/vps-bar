@@ -9,13 +9,16 @@ private func host(_ name: String, _ status: MonitoredHost.Status = .up, alert: B
 private actor FakeHub: HubReading {
     var result: Result<[MonitoredHost], HubError>
     var historyDelay: [String: Duration] = [:]
+    var historyFails = false
     init(_ result: Result<[MonitoredHost], HubError>) { self.result = result }
     func set(_ result: Result<[MonitoredHost], HubError>) { self.result = result }
     func delay(_ id: String, _ duration: Duration) { historyDelay[id] = duration }
+    func failHistory() { historyFails = true }
     func hosts() async throws -> [MonitoredHost] { try result.get() }
     func history(hostID: String, range: TimeRange) async throws -> [Sample] {
         if let delay = historyDelay[hostID] { try await Task.sleep(for: delay) }
-        return [Sample(date: .now, cpu: hostID == "a" ? 1 : 2, memory: 0, disk: 0, sent: 0, received: 0)]
+        if historyFails { throw HubError.badResponse(status: 502) }
+        return [Sample(date: .now, cpu: hostID == "a" ? 1 : 2, memory: range.length, disk: 0, sent: 0, received: 0)]
     }
 }
 
@@ -71,6 +74,26 @@ private actor FakeHub: HubReading {
         #expect(store.expandedID == "b")
         guard case .loaded(let samples) = store.history else { Issue.record("no history"); return }
         #expect(samples.first?.cpu == 2)
+    }
+
+    @Test func switchingTheRangeNeverWaitsOrLosesTheCurve() async {
+        let hub = FakeHub(.success([]))
+        let store = MonitorStore(hub: hub)
+        store.toggle("a")
+        await store.loadHistory()
+        await hub.failHistory()
+        for attempt in 1...2 {
+            for range in [TimeRange.hour, .week, .day] {
+                store.select(range)
+                guard case .loaded(let samples) = store.history else { Issue.record("\(range) is not there, attempt \(attempt)"); return }
+                #expect(samples.first?.memory == range.length)
+            }
+            await store.loadHistory()
+        }
+        store.toggle("b")
+        guard case .loading = store.history else { Issue.record("curves of another host"); return }
+        await store.loadHistory()
+        guard case .failed = store.history else { Issue.record("the failure is hidden"); return }
     }
 
     @Test func updatesFasterWhileOpenOrFailing() async {
