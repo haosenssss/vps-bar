@@ -20,16 +20,17 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 /usr/bin/lipo -create "${binaries[@]}" -output "$app/Contents/MacOS/VPSBar"
 # The symbols contain folder names of the Mac that built it.
 /usr/bin/strip -S -x "$app/Contents/MacOS/VPSBar"
-cp -R Fonts Scripts/remote.sh Scripts/askpass.sh "$app/Contents/Resources/"
+cp -R Fonts Icon/AppIcon.icns Scripts/remote.sh Scripts/askpass.sh "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<'P'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>CFBundleIdentifier</key><string>local.vpsbar</string>
   <key>CFBundleName</key><string>VPS Bar</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleExecutable</key><string>VPSBar</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleShortVersionString</key><string>0.1.1</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>ATSApplicationFontsPath</key><string>Fonts</string>

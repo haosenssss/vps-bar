@@ -1,3 +1,5 @@
+<img src="docs/icon.png" width="112" alt="">
+
 # VPS Bar
 
 **All your servers, one glance away.**
