@@ -48,7 +48,7 @@ final class StatusItemController: NSObject {
         button.addSubview(badge)
     }
 
-    private static let icon: NSImage = {
+    static let icon: NSImage = {
         let image = NSImage(size: NSSize(width: 18, height: 14), flipped: true) { _ in
             let pulse = NSBezierPath()
             pulse.move(to: NSPoint(x: 1, y: 7.5))
