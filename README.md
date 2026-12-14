@@ -4,7 +4,7 @@ Your servers in the macOS menu bar. Hover over the icon to see CPU, memory, disk
 
 <img src="docs/panel.png" width="348" alt="The panel with two hosts, one of them opened to show its history">
 
-VPS Bar installs and uses [Beszel](https://github.com/henrygd/beszel). One of your servers becomes the hub, which stores the history and sends the alerts. The others run a small agent. You add, move and remove everything from the app.
+VPS Bar installs and uses [Beszel](https://github.com/henrygd/beszel). One of your servers becomes the hub, which stores the history and sends the alerts. Every server runs a small agent. You add, move and remove everything from the app.
 
 ## Requirements
 
@@ -31,7 +31,9 @@ On your Mac:
 On your servers:
 
 - Beszel 0.21.2, checked against a fixed SHA-256, as the systemd services `beszel-hub`, `beszel-agent` and `beszel-tunnel`.
-- On the hub, an account named `beszel-tunnel` and one file in `/etc/ssh/sshd_config.d/`.
+- System accounts without a password: `beszel-agent` on every server, `beszel` and `beszel-tunnel` on the hub.
+- On the hub, one file in `/etc/ssh/sshd_config.d/` that limits the `beszel-tunnel` account.
+- With a password, the new public key in `/root/.ssh/authorized_keys`.
 
 Nothing new is open to the internet. The hub listens on `127.0.0.1` only. Your Mac and the other servers reach it through SSH, and the key each server uses can open that one port and nothing else.
 
