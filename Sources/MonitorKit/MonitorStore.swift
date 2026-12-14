@@ -1,0 +1,126 @@
+import Foundation
+import Observation
+
+@MainActor @Observable
+final class MonitorStore {
+    enum Connection { case notConfigured, connecting, online, unreachable }
+    enum Summary: Equatable { case notConfigured, connecting, unreachable, offline(Int), alerting(Int), online(Int) }
+    enum History { case loading, loaded([Sample]), failed }
+
+    private static let openDelay = Duration.seconds(10)
+    private static let idleDelay = Duration.seconds(60)
+    /// One failed update is normal after the Mac wakes or changes network.
+    private static let failuresBeforeUnreachable = 2
+
+    private(set) var connection: Connection
+    private(set) var hosts: [MonitoredHost] = []
+    private(set) var lastUpdate: Date?
+    private(set) var isPanelOpen = false
+    private(set) var expandedID: String?
+    private(set) var range = TimeRange.day
+    private(set) var history = History.loading
+
+    private var hub: (any HubReading)?
+    private var failures = 0
+    private var loop: Task<Void, Never>?
+
+    init(hub: (any HubReading)?) {
+        self.hub = hub
+        connection = hub == nil ? .notConfigured : .connecting
+    }
+
+    func connect(_ newHub: any HubReading) {
+        hub = newHub
+        failures = 0
+        connection = .connecting
+        start()
+    }
+
+    var summary: Summary {
+        switch connection {
+        case .notConfigured: return .notConfigured
+        case .connecting: return .connecting
+        case .unreachable: return .unreachable
+        case .online:
+            let offline = hosts.count { $0.status == .down }
+            if offline > 0 { return .offline(offline) }
+            let alerting = hosts.count { $0.hasTriggeredAlert }
+            return alerting > 0 ? .alerting(alerting) : .online(hosts.count { $0.status == .up })
+        }
+    }
+
+    var needsAttention: Bool {
+        switch summary {
+        case .unreachable, .offline, .alerting: true
+        case .notConfigured, .connecting, .online: false
+        }
+    }
+
+    var refreshDelay: Duration { isPanelOpen || failures > 0 ? Self.openDelay : Self.idleDelay }
+
+    /// Updates now and then keeps updating. Call again to update without waiting.
+    func start() {
+        guard hub != nil else { return }
+        loop?.cancel()
+        loop = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.refresh()
+                guard let delay = self?.refreshDelay else { return }
+                try? await Task.sleep(for: delay)
+            }
+        }
+    }
+
+    func stop() { loop?.cancel() }
+
+    func setPanelOpen(_ isOpen: Bool) {
+        guard isOpen != isPanelOpen else { return }
+        isPanelOpen = isOpen
+        if isOpen { start() }
+    }
+
+    func toggle(_ hostID: String) {
+        expandedID = expandedID == hostID ? nil : hostID
+        history = .loading
+    }
+
+    func select(_ newRange: TimeRange) {
+        guard newRange != range else { return }
+        range = newRange
+        history = .loading
+    }
+
+    func refresh() async {
+        guard let hub else { return }
+        do {
+            let latest = try await hub.hosts()
+            guard !Task.isCancelled else { return }
+            hosts = latest
+            lastUpdate = .now
+            failures = 0
+            connection = .online
+        } catch {
+            // A cancelled update was replaced by a newer one, so it says nothing about the hub.
+            guard !Task.isCancelled else { return }
+            NSLog("Update failed: \(error)")
+            failures += 1
+            if failures >= Self.failuresBeforeUnreachable { connection = .unreachable }
+        }
+        if isPanelOpen, expandedID != nil { await loadHistory() }
+    }
+
+    func loadHistory() async {
+        guard let hub, let hostID = expandedID else { return }
+        let requestedRange = range
+        let result: History
+        do {
+            result = .loaded(try await hub.history(hostID: hostID, range: requestedRange))
+        } catch {
+            NSLog("History failed: \(error)")
+            result = .failed
+        }
+        // The user may have opened another host or range while this was loading.
+        guard !Task.isCancelled, hostID == expandedID, requestedRange == range else { return }
+        history = result
+    }
+}

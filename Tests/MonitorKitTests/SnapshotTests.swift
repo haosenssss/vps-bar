@@ -1,0 +1,119 @@
+import AppKit
+import CoreText
+import SwiftUI
+import Testing
+@testable import MonitorKit
+
+private struct SampleHub: HubReading {
+    var list: [MonitoredHost]
+    func hosts() async throws -> [MonitoredHost] { list }
+    func history(hostID: String, range: TimeRange) async throws -> [Sample] {
+        let count = Int(range.length / range.interval)
+        return (0..<count).filter { !(30...38).contains($0) }.map { index in
+            let wave = abs(sin(Double(index) * 1.7) * sin(Double(index) * 0.4))
+            return Sample(
+                date: .now.addingTimeInterval(-Double(count - index) * range.interval), cpu: 8 + wave * 60, memory: 70 + wave * 5, disk: 55,
+                sent: wave * 4e5, received: wave * 1.2e6)
+        }
+    }
+}
+
+private func host(_ name: String, _ cpu: Double, _ memory: Double, _ disk: Double, status: MonitoredHost.Status = .up, alert: Bool = false) -> MonitoredHost {
+    let sample = Sample(date: .now.addingTimeInterval(status == .up ? -20 : -200), cpu: cpu, memory: memory, disk: disk, sent: 8e5, received: 1.2e6)
+    return MonitoredHost(id: name, name: name, status: status, uptime: 13_400_000, latest: sample, hasTriggeredAlert: alert)
+}
+
+/// Draws the real views to PNG files for a look by eye: SNAPSHOT_DIR=<folder> swift test
+@Suite(.serialized, .enabled(if: ProcessInfo.processInfo.environment["SNAPSHOT_DIR"] != nil))
+@MainActor struct SnapshotTests {
+    private let folder = URL(filePath: ProcessInfo.processInfo.environment["SNAPSHOT_DIR"] ?? "")
+
+    init() {
+        let fonts = URL(filePath: #filePath).appending(path: "../../../Fonts").standardized
+        for weight in ["Regular", "Medium", "SemiBold"] {
+            CTFontManagerRegisterFontsForURL(fonts.appending(path: "Poppins-\(weight).ttf") as CFURL, .process, nil)
+        }
+        #expect(NSFont(name: "Poppins-SemiBold", size: 12) != nil)
+    }
+
+    private func draw(_ view: some View, _ name: String, size: NSSize, dark: Bool) async throws {
+        let hosting = NSHostingView(rootView: view)
+        hosting.sizingOptions = []
+        hosting.frame = NSRect(origin: .zero, size: size)
+        let window = NSWindow(contentRect: hosting.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        window.contentView = hosting
+        try await Task.sleep(for: .milliseconds(400))
+        hosting.layoutSubtreeIfNeeded()
+        let bitmap = try #require(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+        hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
+        try #require(bitmap.representation(using: .png, properties: [:])).write(to: folder.appending(path: "\(name).png"))
+    }
+
+    private func preferences(_ language: Language = .english, _ palette: Palette = .clay) -> Preferences {
+        let preferences = Preferences(defaults: UserDefaults(suiteName: "snapshot")!)
+        preferences.language = language
+        preferences.palette = palette
+        return preferences
+    }
+
+    private func controller(_ store: MonitorStore, _ language: Language = .english) -> HubController {
+        let defaults = UserDefaults(suiteName: "snapshot")!
+        defaults.set("tokyo", forKey: "hub")
+        return HubController(store: store, manager: HubManager(ssh: SSH(configFile: folder.appending(path: "config").path())), backups: BackupFolder(url: folder.appending(path: "backups")), defaults: defaults) { Strings(language) }
+    }
+
+    private func drawPanel(_ hosts: [MonitoredHost], _ name: String, expand: String? = nil, dark: Bool = false, language: Language = .english, palette: Palette = .clay, height: CGFloat = 640) async throws -> CGFloat {
+        let store = MonitorStore(hub: SampleHub(list: hosts))
+        await store.refresh()
+        if let expand { store.toggle(expand) }
+        var reported: CGFloat = 0
+        let panel = PanelView(
+            controller: controller(store, language), preferences: preferences(language, palette), isPinned: false, maxHeight: height,
+            openSettings: {}, openServers: {}, onHeightChange: { reported = $0 })
+        try await draw(panel, name, size: NSSize(width: PanelView.width, height: height), dark: dark)
+        return reported
+    }
+
+    @Test func panels() async throws {
+        let two = [host("tokyo", 2, 21, 34), host("paris", 1, 25, 55)]
+        _ = try await drawPanel(two, "overview")
+        _ = try await drawPanel([host("tokyo", 2, 21, 34), host("paris", 91, 72, 55, alert: true)], "expanded", expand: "paris")
+        _ = try await drawPanel([host("tokyo", 2, 21, 34), host("paris", 1, 25, 55, status: .down)], "offline-zh", expand: "tokyo", dark: true, language: .chinese, palette: .plum)
+    }
+
+    @Test func manyHostsScrollInsideTheScreen() async throws {
+        let many = (1...20).map { host("host-\($0)", 10, 20, 30) }
+        #expect(try await drawPanel(many, "many", height: 500) <= 500)
+    }
+
+    @Test func settings() async throws {
+        let store = MonitorStore(hub: SampleHub(list: [host("tokyo", 2, 21, 34), host("paris", 1, 25, 55)]))
+        await store.refresh()
+        try await BackupFolder(url: folder.appending(path: "backups")).add(date: .now.addingTimeInterval(-3 * 3600)) { try Data().write(to: $0) }
+        let controller = controller(store)
+        try await draw(HubRow(controller: controller, strings: Strings(.english), openServers: {}, target: "paris").background(Theme.surface), "move", size: NSSize(width: 480, height: 180), dark: false)
+        try await draw(AlertRow(controller: controller, strings: Strings(.english)).background(Theme.surface), "alerts", size: NSSize(width: 480, height: 70), dark: false)
+        try await drawDeadHub()
+        try await draw(SettingsView(preferences: preferences(), controller: controller, openServers: {}), "settings", size: NSSize(width: 480, height: 440), dark: false)
+    }
+
+    private func drawDeadHub() async throws {
+        struct DeadHub: HubReading {
+            func hosts() async throws -> [MonitoredHost] { throw HubError.tunnelFailed("") }
+            func history(hostID: String, range: TimeRange) async throws -> [Sample] { [] }
+        }
+        let store = MonitorStore(hub: DeadHub())
+        for _ in 0..<2 { await store.refresh() }
+        UserDefaults(suiteName: "snapshot")!.set(["tokyo", "paris"], forKey: "backedUpHosts")
+        let dead = controller(store)
+        #expect(dead.moveTargets == ["paris"], "known from the backup")
+        try await draw(HubRow(controller: dead, strings: Strings(.english), openServers: {}, target: "paris").background(Theme.surface), "restore", size: NSSize(width: 480, height: 220), dark: false)
+    }
+
+    @Test func servers() async throws {
+        let store = MonitorStore(hub: SampleHub(list: [host("tokyo", 2, 21, 34), host("paris", 1, 25, 55)]))
+        await store.refresh()
+        try await draw(ServersView(controller: controller(store), preferences: preferences()), "servers", size: NSSize(width: 460, height: 340), dark: true)
+    }
+}

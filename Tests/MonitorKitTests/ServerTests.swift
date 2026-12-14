@@ -1,0 +1,197 @@
+import Foundation
+import Testing
+@testable import MonitorKit
+
+/// The whole life of a hub and its hosts on throwaway servers, see Tests/servers/up.sh
+@Suite(.serialized, .enabled(if: ProcessInfo.processInfo.environment["SERVERS"] != nil))
+struct ServerTests {
+    private let ssh = SSH(configFile: ProcessInfo.processInfo.environment["SERVERS"]) {
+        try String(contentsOf: URL(filePath: #filePath).appending(path: "../../../Scripts/remote.sh").standardized, encoding: .utf8)
+    }
+
+    private func shell(_ command: String, on name: String) async throws -> Command.Result {
+        try await Command.run("/usr/bin/ssh", ssh.configArguments + [name, command])
+    }
+
+    @Test func installsConnectsAndRemoves() async throws {
+        let manager = HubManager(ssh: ssh)
+        await #expect(throws: HubError.self) { try await manager.setUpHub(on: "hub-test", password: "quotes ' and \\ break") }
+        let password = "Throwaway1234567890"
+        try await manager.setUpHub(on: "hub-test", password: password)
+        await #expect(throws: HubError.message("hub-test: A hub is already installed here")) {
+            try await manager.setUpHub(on: "hub-test", password: password)
+        }
+
+        let tunnel = HubTunnel(ssh: ssh, host: "hub-test")
+        let client = BeszelClient(login: HubLogin(email: HubManager.email, password: password)) { try await tunnel.baseURL() }
+        #expect(try await client.hosts().isEmpty)
+
+        try await manager.add("hub-test", hub: "hub-test", client: client)
+        try await manager.add("host-test", hub: "hub-test", client: client)
+        var hosts = try await client.hosts()
+        #expect(hosts.map(\.name) == ["host-test", "hub-test"] && hosts.allSatisfy { $0.status == .up })
+        await #expect(throws: HubError.message("host-test: An agent is already installed here")) {
+            try await manager.add("host-test", hub: "hub-test", client: client)
+        }
+        #expect(try await client.hosts().count == 2, "a refused attempt leaves the running agent alone")
+
+        try await checkExposure()
+        try await checkTunnelAccountLimits()
+
+        // The token was temporary, a restart must still work without it.
+        _ = try await shell("systemctl restart beszel-hub", on: "hub-test")
+        _ = try await shell("systemctl restart beszel-tunnel beszel-agent", on: "host-test")
+        try await Task.sleep(for: .seconds(25))
+        hosts = try await client.hosts()
+        #expect(hosts.count == 2 && hosts.allSatisfy { $0.status == .up })
+
+        try await client.saveNotificationAddresses(["telegram://1:a@telegram?chats=2"])
+        #expect(try await client.notificationAddresses() == ["telegram://1:a@telegram?chats=2"])
+        try await client.saveNotificationAddresses([])
+        #expect(try await client.notificationAddresses().isEmpty)
+
+        let host = try #require(hosts.first { $0.name == "host-test" })
+        #expect(try await manager.remove(host, hub: "hub-test", client: client) == nil)
+        #expect(try await client.hosts().map(\.name) == ["hub-test"])
+        #expect(try await shell("ls -d /opt/beszel* /etc/beszel* /var/lib/beszel* /etc/systemd/system/beszel* 2>/dev/null; id beszel-agent", on: "host-test").output == "")
+        #expect(try await shell("cat /etc/beszel/tunnel_keys", on: "hub-test").output == "")
+
+        // Adding it again must work after a clean removal.
+        try await manager.add("host-test", hub: "hub-test", client: client)
+        #expect(try await client.hosts().count == 2)
+        await tunnel.close()
+
+        try await checkMove(from: "hub-test", to: "host-test", password: password)
+        try await checkMove(from: "host-test", to: "hub-test", password: password)
+        try await checkThresholds(password: password)
+        try await checkRestoreAfterTheHubDied(password: password)
+    }
+
+    private func connect(_ name: String, _ password: String) -> (HubTunnel, BeszelClient) {
+        let tunnel = HubTunnel(ssh: ssh, host: name)
+        return (tunnel, BeszelClient(login: HubLogin(email: HubManager.email, password: password)) { try await tunnel.baseURL() })
+    }
+
+    private func checkThresholds(password: String) async throws {
+        let (tunnel, client) = connect("hub-test", password)
+        let ids = try await client.hosts().map(\.id)
+        #expect(try await client.thresholds() == [.cpu: 85, .memory: 85, .disk: 85])
+        try await client.setThreshold(.disk, 90, hostIDs: ids)
+        #expect(try await client.thresholds() == [.cpu: 85, .memory: 85, .disk: 90])
+        try await client.setThreshold(.cpu, 70, hostIDs: [ids[0]])
+        #expect(try await client.thresholds() == [.memory: 85, .disk: 90], "different hosts, no common value")
+        await tunnel.close()
+    }
+
+    /// hub-test is switched off like a dead server, and comes back after its hub was restored on host-test.
+    private func checkRestoreAfterTheHubDied(password: String) async throws {
+        let manager = HubManager(ssh: ssh)
+        let (oldTunnel, oldClient) = connect("hub-test", password), (newTunnel, newClient) = connect("host-test", password)
+        let before = try await oldClient.hosts()
+        let folder = FileManager.default.temporaryDirectory.appending(path: "restore test \(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let backup = folder.appending(path: "backup.tar.gz")
+        try await manager.backUp("hub-test", client: oldClient, to: backup)
+        #expect(try await shell("systemctl is-active beszel-hub; ls /var/lib/beszel/beszel_data/backups", on: "hub-test").output == "active", "nothing stays on the server")
+        await oldTunnel.close()
+
+        let folders = "stat -c '%n %a %U' / /var /var/lib"
+        let permissions = try await shell(folders, on: "host-test").output
+        _ = try await Command.run("/usr/local/bin/docker", ["stop", "hub-test"])
+        await #expect(throws: HubError.self, "without a backup nothing changes") {
+            _ = try await manager.move(from: "hub-test", to: "host-test", connect: { newClient }, report: { _ in })
+        }
+        let failures = try await manager.move(from: "hub-test", to: "host-test", backup: backup, connect: { newClient }, report: { _ in })
+        #expect(Array(failures.keys) == ["hub-test"])
+        #expect(try await shell(folders, on: "host-test").output == permissions, "unpacking leaves the system folders alone")
+        var hosts = try await newClient.hosts()
+        #expect(hosts.map(\.id) == before.map(\.id))
+        #expect(hosts.first { $0.name == "host-test" }?.status == .up)
+        #expect(try await newClient.thresholds() == [.memory: 85, .disk: 90], "the alert settings come from the backup")
+
+        _ = try await Command.run("/usr/local/bin/docker", ["start", "hub-test"])
+        for _ in 0..<30 where try await shell("systemctl is-active beszel-hub", on: "hub-test").output != "active" { try await Task.sleep(for: .seconds(1)) }
+        #expect(try await shell("systemctl is-active beszel-hub", on: "hub-test").output == "active", "the old hub is back and must be retired")
+        try await manager.ssh.call("remove_hub", on: "hub-test")
+        try await manager.reconnect(try #require(hosts.first { $0.name == "hub-test" }), hub: "host-test", client: newClient)
+        hosts = try await newClient.hosts()
+        #expect(hosts.allSatisfy { $0.status == .up })
+        #expect(try await shell("systemctl is-active beszel-hub beszel-tunnel beszel-agent", on: "hub-test").output == "inactive\nactive\nactive")
+        await newTunnel.close()
+    }
+
+    private func checkMove(from old: String, to new: String, password: String) async throws {
+        let (oldTunnel, oldClient) = connect(old, password), (newTunnel, newClient) = connect(new, password)
+        let before = try await oldClient.hosts()
+        let history = try await oldClient.history(hostID: before[0].id, range: .hour).count
+        await oldTunnel.close()
+
+        let failures = try await HubManager(ssh: ssh).move(from: old, to: new, connect: { newClient }, report: { _ in })
+        #expect(failures == [:])
+        let after = try await newClient.hosts()
+        #expect(after.map(\.id) == before.map(\.id) && after.allSatisfy { $0.status == .up })
+        #expect(try await newClient.history(hostID: before[0].id, range: .hour).count >= history && history > 0, "the history moved along")
+        #expect(try await shell("systemctl is-active beszel-hub beszel-tunnel beszel-agent", on: new).output == "active\ninactive\nactive")
+        #expect(try await shell("systemctl is-active beszel-hub beszel-tunnel beszel-agent", on: old).output == "inactive\nactive\nactive")
+        #expect(try await shell("ls -d /var/lib/beszel /var/lib/beszel-move.tar.gz /etc/ssh/sshd_config.d/60-beszel-tunnel.conf 2>/dev/null", on: old).output == "")
+        #expect(try await shell("ls -d /var/lib/beszel.removed-* | wc -l", on: old).output == "1", "the old data is kept")
+        await newTunnel.close()
+    }
+
+    @Test func movingToAnUnsuitableServerKeepsTheHubRunning() async throws {
+        await #expect(throws: HubError.self) {
+            _ = try await HubManager(ssh: ssh).move(from: "host-test", to: "host-test", connect: { throw HubError.message("never") }, report: { _ in })
+        }
+        // The restore above left the hub there.
+        #expect(try await shell("systemctl is-active beszel-hub", on: "host-test").output == "active")
+    }
+
+    private func checkExposure() async throws {
+        let listening = try await shell("ss -ltnH | awk '{print $4}' | sort -u", on: "host-test").output
+        #expect(listening.contains("127.0.0.1:45877") && !listening.contains("45876"))
+        let outside = try await shell("curl -s -m 3 http://hub-test:8090/api/health; echo status $?", on: "host-test").output
+        #expect(outside == "status 7", "the hub must refuse direct connections")
+        let secrets = try await shell("grep -rl PASSWORD /etc/beszel; stat -c %a /etc/beszel/hub.env /var/lib/beszel", on: "hub-test").output
+        #expect(secrets == "600\n700")
+        #expect(try await shell("stat -c '%a %U' /etc/beszel-agent/tunnel_key /etc/beszel-agent/agent.env", on: "host-test").output == "600 beszel-agent\n600 root")
+    }
+
+    /// What someone could do with the key of a broken-in server.
+    private func checkTunnelAccountLimits() async throws {
+        let options = "-F none -i /etc/beszel-agent/tunnel_key -o UserKnownHostsFile=/etc/beszel-agent/known_hosts -o HostKeyAlias=beszel-hub -o BatchMode=yes"
+        func attempt(_ arguments: String) async throws -> Command.Result {
+            try await shell("timeout 10 ssh \(options) \(arguments)", on: "host-test")
+        }
+        let command = try await attempt("beszel-tunnel@hub-test id")
+        #expect(command.status != 0 && !command.output.contains("uid="), "commands must not run")
+        #expect(try await attempt("-W 127.0.0.1:22 beszel-tunnel@hub-test").output == "", "only the hub port may be reached")
+        #expect(try await attempt("-W 127.0.0.1:22 beszel-tunnel@hub-test").status != 0)
+        #expect(try await attempt("-o ExitOnForwardFailure=yes -NR 127.0.0.1:9000:127.0.0.1:22 beszel-tunnel@hub-test").status == 255)
+        #expect(try await attempt("root@hub-test id").status == 255, "the key must not open other accounts")
+        let root = try await shell("echo still works", on: "hub-test")
+        #expect(root.output == "still works")
+    }
+
+    @Test func passwordIsUsedOnceToInstallAKey() async throws {
+        let published = try await Command.run("/usr/local/bin/docker", ["port", "host-test", "22"]).output
+        let server = try #require(NewServer(name: "typed-test", address: published))
+        let askpass = URL(filePath: #filePath).appending(path: "../../../Scripts/askpass.sh").standardized.path()
+        let config = try String(contentsOfFile: ssh.configPath, encoding: .utf8)
+
+        await #expect(throws: HubError.self) { try await ssh.enroll(server, password: "wrong", askpass: askpass) }
+        #expect(try String(contentsOfFile: ssh.configPath, encoding: .utf8) == config, "a wrong password changes nothing")
+
+        try await ssh.enroll(server, password: "Throwaway pass\"word", askpass: askpass)
+        #expect(try ssh.isConfigured("typed-test"))
+        #expect(try await ssh.address(of: "typed-test") == SSHAddress(user: "root", hostname: "127.0.0.1", port: server.port))
+        #expect(try await shell("hostname", on: "typed-test").output == "host-test")
+        #expect(try String(contentsOfFile: ssh.configPath, encoding: .utf8).hasPrefix(config))
+    }
+
+    @Test func failedAttemptLeavesNothingBehind() async throws {
+        let client = BeszelClient(login: HubLogin(email: "", password: "")) { throw HubError.message("no hub") }
+        await #expect(throws: HubError.message("no hub")) { try await HubManager(ssh: ssh).add("host-test", hub: "hub-test", client: client) }
+        await #expect(throws: HubError.self) { try await HubManager(ssh: ssh).setUpHub(on: "nowhere.invalid", password: "x") }
+    }
+}
