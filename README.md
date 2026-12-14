@@ -48,6 +48,6 @@ swift test
 SERVERS=$(Tests/servers/up.sh) swift test --filter ServerTests; Tests/servers/down.sh
 ```
 
-## Credits
+## License
 
-[Beszel](https://github.com/henrygd/beszel) by henrygd, MIT License. [Poppins](https://github.com/itfoundry/Poppins) by Indian Type Foundry, [SIL Open Font License](Fonts/OFL.txt).
+[MIT](LICENSE). It builds on [Beszel](https://github.com/henrygd/beszel) by henrygd, also MIT, and includes the font [Poppins](https://github.com/itfoundry/Poppins) by Indian Type Foundry, [SIL Open Font License](Fonts/OFL.txt).
