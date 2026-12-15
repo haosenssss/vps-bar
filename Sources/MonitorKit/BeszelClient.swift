@@ -20,6 +20,10 @@ enum HubError: Error, Equatable {
 protocol HubReading: Sendable {
     func hosts() async throws -> [MonitoredHost]
     func history(hostID: String, range: TimeRange) async throws -> [Sample]
+    /// The last hour.
+    func latency(hostID: String) async throws -> [Carrier: [Probe]]
+    /// Reports every second until the caller is cancelled.
+    func watch(hostIDs: [String], onReading: @escaping @Sendable (String, Reading) async -> Void) async throws
 }
 
 actor BeszelClient: HubReading {
@@ -51,10 +55,12 @@ actor BeszelClient: HubReading {
         let systems: [SystemRecord] = try await list("systems", ["sort": "name", "perPage": "500", "fields": "id,name,status,info.u"])
         let alerts: [AlertRecord] = try await list("alerts", ["filter": "triggered=true", "perPage": "500", "fields": "system"])
         let alerting = Set(alerts.map(\.system))
+        let details: [DetailsRecord] = try await list("system_details", ["perPage": "500", "fields": "id,os_name"])
+        let names = Dictionary(details.map { ($0.id, $0.os_name) }) { $1 }
         return try await withThrowingTaskGroup(of: (Int, MonitoredHost).self) { group in
             for (index, system) in systems.enumerated() {
                 group.addTask {
-                    (index, system.host(latest: try await self.latest(of: system), hasTriggeredAlert: alerting.contains(system.id)))
+                    (index, system.host(try await self.latest(of: system), hasTriggeredAlert: alerting.contains(system.id), os: names[system.id] ?? nil))
                 }
             }
             var hosts: [(Int, MonitoredHost)] = []
@@ -69,16 +75,58 @@ actor BeszelClient: HubReading {
             "filter": "system='\(hostID)' && type='\(range.recordType)' && created>='\(since)'", "sort": "created", "perPage": "500",
             "fields": StatsRecord.fields,
         ])
-        return try records.map { try $0.sample() }
+        return try records.map { $0.stats.sample(at: try $0.date()) }
     }
 
-    private func latest(of system: SystemRecord) async throws -> Sample? {
+    func latency(hostID: String) async throws -> [Carrier: [Probe]] {
+        let monitors = try await monitors("system='\(hostID)'")
+        let since = Int(Date.now.addingTimeInterval(-3600).timeIntervalSince1970 * 1000)
+        let records: [ProbeRecord] = try await list("network_monitor_stats", [
+            "filter": "system='\(hostID)' && type='1m' && created>=\(since)", "perPage": "500", "fields": "monitor,created,total_count,success_count,res_sum",
+        ])
+        let carriers = Dictionary(monitors.compactMap { monitor in Carrier.allCases.first { $0.target == monitor.target }.map { (monitor.id, $0) } }) { $1 }
+        return Dictionary(grouping: records.filter { carriers[$0.monitor] != nil }) { carriers[$0.monitor]! }.mapValues { $0.map(\.probe) }
+    }
+
+    func monitors(_ filter: String = "") async throws -> [MonitorRecord] {
+        try await list("network_monitors", ["filter": filter, "perPage": "500", "fields": "id,system,target"])
+    }
+
+    static func liveTopic(_ hostID: String) -> String {
+        let options = #"{"query":{"system":"\#(hostID)"}}"#
+        return "rt_metrics?options=\(options.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!)"
+    }
+
+    func watch(hostIDs: [String], onReading: @escaping @Sendable (String, Reading) async -> Void) async throws {
+        struct Connection: Decodable { let clientId: String }
+        struct Message: Decodable { let stats: StatsRecord.Stats }
+        struct Subscription: Encodable { let clientId: String; let subscriptions: [String] }
+        struct Nothing: Decodable {}
+        let topics = Dictionary(uniqueKeysWithValues: hostIDs.map { (Self.liveTopic($0), $0) })
+        let (bytes, response) = try await session.bytes(for: URLRequest(url: try await baseURL().appending(path: "api/realtime")))
+        guard let status = (response as? HTTPURLResponse)?.statusCode, status == 200 else { throw HubError.badResponse(status: (response as? HTTPURLResponse)?.statusCode ?? 0) }
+        var event = ""
+        for try await line in bytes.lines {
+            if line.hasPrefix("event:") { event = String(line.dropFirst(6)) }
+            guard line.hasPrefix("data:") else { continue }
+            let data = Data(line.dropFirst(5).utf8)
+            if event == "PB_CONNECT" {
+                let connection = try JSONDecoder().decode(Connection.self, from: data)
+                let body = try JSONEncoder().encode(Subscription(clientId: connection.clientId, subscriptions: Array(topics.keys)))
+                let _: Nothing = try await call("POST", "api/realtime", body: body)
+            } else if let hostID = topics[event] {
+                await onReading(hostID, try JSONDecoder().decode(Message.self, from: data).stats.reading(at: .now))
+            }
+        }
+    }
+
+    private func latest(of system: SystemRecord) async throws -> Reading? {
         // 1m records are deleted after an hour, so a host that is down may only have the longer averages.
         let type = system.status == MonitoredHost.Status.up.rawValue ? " && type='1m'" : ""
         let records: [StatsRecord] = try await list("system_stats", [
-            "filter": "system='\(system.id)'\(type)", "sort": "-created", "perPage": "1", "fields": StatsRecord.fields,
+            "filter": "system='\(system.id)'\(type)", "sort": "-created", "perPage": "1", "fields": StatsRecord.allFields,
         ])
-        return try records.first?.sample()
+        return try records.first.map { $0.stats.reading(at: try $0.date()) }
     }
 
     func list<Record: Decodable>(_ collection: String, _ query: [String: String]) async throws -> [Record] {
@@ -151,6 +199,20 @@ private struct TokenResponse: Decodable {
 }
 private struct Page<Record: Decodable>: Decodable { let items: [Record] }
 private struct AlertRecord: Decodable { let system: String }
+private struct DetailsRecord: Decodable { let id: String; let os_name: String? }
+struct MonitorRecord: Decodable { let id: String; let system: String; let target: String }
+
+private struct ProbeRecord: Decodable {
+    let monitor: String
+    /// In milliseconds.
+    let created: Double
+    let total_count: Int
+    let success_count: Int?
+    /// In microseconds.
+    let res_sum: Double?
+
+    var probe: Probe { Probe(date: Date(timeIntervalSince1970: created / 1000), total: total_count, answered: success_count ?? 0, milliseconds: (res_sum ?? 0) / 1000) }
+}
 
 private struct SystemRecord: Decodable, Sendable {
     struct Info: Decodable, Sendable { let u: Double? }
@@ -159,30 +221,49 @@ private struct SystemRecord: Decodable, Sendable {
     let status: String
     let info: Info?
 
-    func host(latest: Sample?, hasTriggeredAlert: Bool) -> MonitoredHost {
-        MonitoredHost(id: id, name: name, status: MonitoredHost.Status(rawValue: status) ?? .pending, uptime: info?.u ?? 0, latest: latest, hasTriggeredAlert: hasTriggeredAlert)
+    func host(_ latest: Reading?, hasTriggeredAlert: Bool, os: String?) -> MonitoredHost {
+        MonitoredHost(
+            id: id, name: name, status: MonitoredHost.Status(rawValue: status) ?? .pending, uptime: info?.u ?? 0, latest: latest?.sample,
+            hasTriggeredAlert: hasTriggeredAlert, details: latest?.details, os: os)
     }
 }
 
 private struct StatsRecord: Decodable {
     struct Stats: Decodable {
+        private static let gigabyte = 1_073_741_824.0
+
         let cpu: Double?
         let mp: Double?
         let dp: Double?
         /// [sent, received] in bytes per second, left out when both are zero.
         let b: [Double]?
+        /// [total, used, cache, ZFS cache] in bytes.
+        let mem: [Double]?
+        /// Total and used in gigabytes.
+        let d: Double?
+        let du: Double?
+
+        func sample(at date: Date) -> Sample {
+            Sample(date: date, cpu: cpu ?? 0, memory: mp ?? 0, disk: dp ?? 0, sent: Self.item(0, of: b), received: Self.item(1, of: b))
+        }
+
+        func reading(at date: Date) -> Reading {
+            Reading(sample: sample(at: date), details: Details(
+                memoryUsed: Self.item(1, of: mem), memoryTotal: Self.item(0, of: mem), diskUsed: (du ?? 0) * Self.gigabyte, diskTotal: (d ?? 0) * Self.gigabyte))
+        }
+
+        private static func item(_ index: Int, of list: [Double]?) -> Double {
+            guard let list, list.indices.contains(index) else { return 0 }
+            return list[index]
+        }
     }
 
     static let fields = "created,stats.cpu,stats.mp,stats.dp,stats.b"
+    static let allFields = fields + ",stats.mem,stats.d,stats.du"
     static let dateStyle = Date.ISO8601FormatStyle(dateTimeSeparator: .space, includingFractionalSeconds: true)
 
     let created: String
     let stats: Stats
 
-    func sample() throws -> Sample {
-        let traffic = stats.b ?? []
-        return Sample(
-            date: try Self.dateStyle.parse(created), cpu: stats.cpu ?? 0, memory: stats.mp ?? 0, disk: stats.dp ?? 0,
-            sent: traffic.first ?? 0, received: traffic.count > 1 ? traffic[1] : 0)
-    }
+    func date() throws -> Date { try Self.dateStyle.parse(created) }
 }

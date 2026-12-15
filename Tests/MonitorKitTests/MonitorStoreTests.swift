@@ -2,8 +2,29 @@ import Foundation
 import Testing
 @testable import MonitorKit
 
-private func host(_ name: String, _ status: MonitoredHost.Status = .up, alert: Bool = false) -> MonitoredHost {
-    MonitoredHost(id: name, name: name, status: status, uptime: 1, latest: nil, hasTriggeredAlert: alert)
+private func host(_ name: String, _ status: MonitoredHost.Status = .up, alert: Bool = false, latest: Sample? = nil) -> MonitoredHost {
+    MonitoredHost(id: name, name: name, status: status, uptime: 1, latest: latest, hasTriggeredAlert: alert)
+}
+
+/// What most tests do not need.
+extension HubReading {
+    func latency(hostID: String) async throws -> [Carrier: [Probe]] { [:] }
+    func watch(hostIDs: [String], onReading: @escaping @Sendable (String, Reading) async -> Void) async throws {}
+}
+
+private actor LiveHub: HubReading {
+    private(set) var isWatched = false
+    func hosts() async throws -> [MonitoredHost] {
+        [host("a", latest: Sample(date: .now - 30, cpu: 1, memory: 0, disk: 0, sent: 0, received: 0)), host("b", .down)]
+    }
+    func history(hostID: String, range: TimeRange) async throws -> [Sample] { [] }
+    func watch(hostIDs: [String], onReading: @escaping @Sendable (String, Reading) async -> Void) async throws {
+        #expect(hostIDs == ["a"], "a host that is off has nothing to say")
+        isWatched = true
+        defer { isWatched = false }
+        await onReading("a", Reading(sample: Sample(date: .now, cpu: 42, memory: 0, disk: 0, sent: 0, received: 0), details: nil))
+        try await Task.sleep(for: .seconds(60))
+    }
 }
 
 private actor FakeHub: HubReading {
@@ -94,6 +115,37 @@ private actor FakeHub: HubReading {
         guard case .loading = store.history else { Issue.record("curves of another host"); return }
         await store.loadHistory()
         guard case .failed = store.history else { Issue.record("the failure is hidden"); return }
+    }
+
+    @Test func showsACurveOnlyForTheChosenMetric() {
+        let store = MonitorStore(hub: nil)
+        store.toggle("a")
+        #expect(store.metric == nil, "a card opens without a curve")
+        store.select(.memory)
+        #expect(store.metric == .memory)
+        store.select(.network)
+        #expect(store.metric == .network)
+        store.select(.network)
+        #expect(store.metric == nil, "the second click closes it")
+        store.select(.cpu)
+        store.toggle("b")
+        #expect(store.expandedID == "b" && store.metric == nil)
+    }
+
+    @Test func watchesLiveOnlyWhileThePanelIsOpen() async throws {
+        let hub = LiveHub()
+        let store = MonitorStore(hub: hub)
+        await store.refresh()
+        #expect(!store.isLive && store.hosts[0].latest?.cpu == 1)
+        store.setPanelOpen(true)
+        for _ in 0..<100 where !store.isLive { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(store.isLive && store.hosts[0].latest?.cpu == 42)
+        await store.refresh()
+        #expect(store.hosts[0].latest?.cpu == 42, "the older record does not replace it")
+        store.setPanelOpen(false)
+        for _ in 0..<100 where await hub.isWatched { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(await !hub.isWatched && !store.isLive)
+        store.stop()
     }
 
     @Test func updatesFasterWhileOpenOrFailing() async {

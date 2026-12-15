@@ -17,6 +17,7 @@ extension BeszelClient {
     private static let alertMinutes = 10.0
     /// Short restarts and one lost minute are not worth a message.
     private static let offlineMinutes = 2.0
+    private static let probeSeconds = 30
 
     private func json(_ object: [String: Any]) throws -> Data { try JSONSerialization.data(withJSONObject: object) }
 
@@ -59,6 +60,18 @@ extension BeszelClient {
     private func saveAlert(_ name: String, value: Double, minutes: Double, hostIDs: [String]) async throws {
         let body = try json(["name": name, "value": value, "min": minutes, "systems": hostIDs, "overwrite": true])
         let _: Nothing = try await call("POST", "api/beszel/user-alerts", body: body)
+    }
+
+    /// The hosts measure their way to the three networks in China. Adds what is missing.
+    func watchLatency(hostIDs: [String]) async throws {
+        let known = Set(try await monitors().map { [$0.system, $0.target] })
+        for hostID in hostIDs {
+            for carrier in Carrier.allCases where !known.contains([hostID, carrier.target]) {
+                // A ping, because some providers answer TCP connections themselves, which looks like no delay at all.
+                let body = try json(["system": hostID, "target": carrier.target, "protocol": "icmp", "interval": Self.probeSeconds, "enabled": true])
+                let _: Nothing = try await call("POST", "api/collections/network_monitors/records", body: body)
+            }
+        }
     }
 
     /// Packs the data of the running hub into a file on its server.

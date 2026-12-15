@@ -6,15 +6,14 @@ struct NewServer: Equatable {
     let hostname: String
     let port: String
 
-    /// Accepts an IP address or a host name, with an optional `:port`.
-    init?(name: String, address: String) {
+    /// Accepts an IP address or a host name.
+    init?(name: String, address: String, port: String) {
         guard name.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9._-]*/) != nil, address.wholeMatch(of: /[A-Za-z0-9:][A-Za-z0-9.:-]*/) != nil else { return nil }
-        let parts = address.split(separator: ":", omittingEmptySubsequences: false)
+        // Several colons are an IPv6 address, a single one is a port that belongs in its own field.
+        guard address.count(where: { $0 == ":" }) != 1, let number = UInt16(port), number > 0 else { return nil }
         self.name = name
-        // Several colons are an IPv6 address.
-        hostname = parts.count == 2 ? String(parts[0]) : address
-        port = parts.count == 2 ? String(parts[1]) : "22"
-        guard !hostname.isEmpty, UInt16(port) != nil else { return nil }
+        hostname = address
+        self.port = String(number)
     }
 }
 

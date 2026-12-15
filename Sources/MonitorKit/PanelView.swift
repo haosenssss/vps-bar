@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct PanelView: View {
-    static let width: CGFloat = 348
+    static let width: CGFloat = 372
     private static let chromeHeight: CGFloat = 90
 
     let controller: HubController
@@ -25,8 +25,8 @@ struct PanelView: View {
                     list(now: context.date).onGeometryChange(for: CGFloat.self, of: \.size.height) { listHeight = $0 }
                 }
                 .scrollBounceBehavior(.basedOnSize)
+                .scrollIndicators(.never)
                 .frame(height: min(listHeight, maxHeight - Self.chromeHeight))
-                divider
                 HStack {
                     QuietButton(title: store.connection == .notConfigured ? strings.setUpHub : "+ \(strings.addHost)", action: openServers)
                     Spacer()
@@ -37,14 +37,12 @@ struct PanelView: View {
         }
         .frame(width: Self.width)
         .fixedSize(horizontal: false, vertical: true)
-        .background(Theme.surface, in: .rect(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.line))
-        .clipShape(.rect(cornerRadius: 12))
+        .background(Theme.backdrop, in: .rect(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Theme.line))
+        .clipShape(.rect(cornerRadius: 16))
         .onGeometryChange(for: CGFloat.self, of: \.size.height, action: onHeightChange)
         .frame(maxHeight: .infinity, alignment: .top)
     }
-
-    private var divider: some View { Rectangle().fill(Theme.line).frame(height: 1) }
 
     private func header(now: Date) -> some View {
         HStack {
@@ -52,27 +50,26 @@ struct PanelView: View {
             Spacer()
             Text(detail(now: now)).font(.poppins(11.5)).monospacedDigit().foregroundStyle(Theme.muted)
         }
-        .padding(.horizontal, 14).padding(.vertical, 10)
+        .padding(.horizontal, 16).padding(.vertical, 10)
     }
 
     private func detail(now: Date) -> String {
         guard let lastUpdate = store.lastUpdate else { return "" }
         let age = now.timeIntervalSince(lastUpdate)
         if store.connection == .unreachable { return strings.lastData(age) }
-        return isPinned ? strings.pinned : strings.updated(age)
+        return isPinned ? strings.pinned : store.isLive ? strings.live : strings.updated(age)
     }
 
     @ViewBuilder private func list(now: Date) -> some View {
-        VStack(spacing: 0) {
+        VStack(spacing: 10) {
             if store.connection == .online, store.hosts.isEmpty {
-                divider
                 Text(strings.noHosts).font(.poppins(12)).foregroundStyle(Theme.muted).padding(20)
             }
             ForEach(store.hosts) { host in
-                divider
-                HostRow(host: host, store: store, preferences: preferences, now: now, isHub: host.name == controller.hub)
+                HostCard(host: host, store: store, preferences: preferences, now: now, isHub: host.name == controller.hub, country: controller.countries[host.name])
             }
         }
+        .padding(.horizontal, 12).padding(.vertical, 2)
     }
 }
 

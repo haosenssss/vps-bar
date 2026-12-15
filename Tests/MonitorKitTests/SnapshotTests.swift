@@ -4,10 +4,27 @@ import SwiftUI
 import Testing
 @testable import MonitorKit
 
+/// Every carrier has its usual delay, and now and then an answer is missing.
+private func sampleLatency(_ delays: [Double] = [80, 84, 101]) -> [Carrier: [Probe]] {
+    Dictionary(uniqueKeysWithValues: zip(Carrier.allCases, delays).enumerated().map { row, pair in
+        (pair.0, (0..<60).map { minute in
+            let isLost = (minute * 7 + row * 5) % [61, 29, 11][row] == 3
+            let delay = pair.1 + 9 * sin(Double(minute) * 0.9 + Double(row)) + 4 * sin(Double(minute) * 2.3)
+            return Probe(date: .now.addingTimeInterval(-Double(minute) * 60 - 20), total: 2, answered: isLost ? 1 : 2, milliseconds: delay * (isLost ? 1 : 2))
+        })
+    })
+}
+
+private func sampleDetails(_ sample: Sample) -> Details {
+    let gigabyte = 1_073_741_824.0
+    return Details(memoryUsed: 2 * gigabyte * sample.memory / 100, memoryTotal: 2 * gigabyte, diskUsed: 40 * gigabyte * sample.disk / 100, diskTotal: 40 * gigabyte)
+}
+
 private struct SampleHub: HubReading {
     var list: [MonitoredHost]
     var isSlow = false
     func hosts() async throws -> [MonitoredHost] { list }
+    func latency(hostID: String) async throws -> [Carrier: [Probe]] { sampleLatency() }
     func history(hostID: String, range: TimeRange) async throws -> [Sample] {
         if isSlow { try await Task.sleep(for: .seconds(60)) }
         let count = Int(range.length / range.interval)
@@ -22,13 +39,14 @@ private struct SampleHub: HubReading {
 
 private func host(_ name: String, _ cpu: Double, _ memory: Double, _ disk: Double, status: MonitoredHost.Status = .up, alert: Bool = false) -> MonitoredHost {
     let sample = Sample(date: .now.addingTimeInterval(status == .up ? -20 : -200), cpu: cpu, memory: memory, disk: disk, sent: 8e5, received: 1.2e6)
-    return MonitoredHost(id: name, name: name, status: status, uptime: 13_400_000, latest: sample, hasTriggeredAlert: alert)
+    return MonitoredHost(id: name, name: name, status: status, uptime: 13_400_000, latest: sample, hasTriggeredAlert: alert, details: sampleDetails(sample), os: "Ubuntu 24.04.4 LTS")
 }
 
 /// Calm curves that follow the day and end at the current values, for the picture in the README.
 private struct ShowcaseHub: HubReading {
     let list: [MonitoredHost]
     func hosts() async throws -> [MonitoredHost] { list }
+    func latency(hostID: String) async throws -> [Carrier: [Probe]] { sampleLatency() }
     func history(hostID: String, range: TimeRange) async throws -> [Sample] {
         guard let latest = list.first(where: { $0.id == hostID })?.latest else { return [] }
         let count = Int(range.length / range.interval)
@@ -51,7 +69,7 @@ private struct ShowcaseHub: HubReading {
 
 /// Half of the README picture: the panel under its icon in the menu bar.
 private struct Showcase: View {
-    static let size = NSSize(width: 440, height: 752)
+    static let size = NSSize(width: 440, height: 876)
     let panel: PanelView
     let time: String
     let backdrop: Color
@@ -110,13 +128,15 @@ private struct Showcase: View {
     private func controller(_ store: MonitorStore, _ language: Language = .english) -> HubController {
         let defaults = UserDefaults(suiteName: "snapshot")!
         defaults.set("tokyo", forKey: "hub")
+        defaults.set(["tokyo": "JP", "paris": "FR", "oslo": "NO"], forKey: "countries")
         return HubController(store: store, manager: HubManager(ssh: SSH(configFile: folder.appending(path: "config").path())), backups: BackupFolder(url: folder.appending(path: "backups")), defaults: defaults) { Strings(language) }
     }
 
-    private func drawPanel(_ hosts: [MonitoredHost], _ name: String, expand: String? = nil, dark: Bool = false, language: Language = .english, palette: Palette = .clay, height: CGFloat = 640, isSlow: Bool = false) async throws -> CGFloat {
+    private func drawPanel(_ hosts: [MonitoredHost], _ name: String, expand: String? = nil, metric: Metric? = nil, dark: Bool = false, language: Language = .english, palette: Palette = .clay, height: CGFloat = 900, isSlow: Bool = false) async throws -> CGFloat {
         let store = MonitorStore(hub: SampleHub(list: hosts, isSlow: isSlow))
         await store.refresh()
         if let expand { store.toggle(expand) }
+        if let metric { store.select(metric) }
         var reported: CGFloat = 0
         let panel = PanelView(
             controller: controller(store, language), preferences: preferences(language, palette), isPinned: false, maxHeight: height,
@@ -128,24 +148,26 @@ private struct Showcase: View {
     @Test func panels() async throws {
         let two = [host("tokyo", 2, 21, 34), host("paris", 1, 25, 55)]
         _ = try await drawPanel(two, "overview")
-        _ = try await drawPanel([host("tokyo", 2, 21, 34), host("paris", 91, 72, 55, alert: true)], "expanded", expand: "paris")
-        _ = try await drawPanel([host("tokyo", 2, 21, 34), host("paris", 1, 25, 55, status: .down)], "offline-zh", expand: "tokyo", dark: true, language: .chinese, palette: .plum)
+        _ = try await drawPanel([host("tokyo", 2, 21, 34), host("paris", 91, 72, 55, alert: true)], "expanded", expand: "paris", metric: .memory)
+        _ = try await drawPanel(two, "latency", expand: "tokyo")
+        _ = try await drawPanel([host("tokyo", 2, 21, 34), host("paris", 1, 25, 55, status: .down)], "offline-zh", expand: "tokyo", metric: .network, dark: true, language: .chinese, palette: .plum)
     }
 
     @Test func readme() async throws {
-        func host(_ name: String, _ days: Double, _ cpu: Double, _ memory: Double, _ disk: Double, _ sent: Double, _ received: Double) -> MonitoredHost {
+        func host(_ name: String, _ os: String, _ days: Double, _ cpu: Double, _ memory: Double, _ disk: Double, _ sent: Double, _ received: Double) -> MonitoredHost {
             let sample = Sample(date: .now, cpu: cpu, memory: memory, disk: disk, sent: sent, received: received)
-            return MonitoredHost(id: name, name: name, status: .up, uptime: days * 86_400, latest: sample, hasTriggeredAlert: false)
+            return MonitoredHost(id: name, name: name, status: .up, uptime: days * 86_400, latest: sample, hasTriggeredAlert: false, details: sampleDetails(sample), os: os)
         }
-        let hosts = [host("tokyo", 155, 24, 41, 34, 4.2e5, 9.6e5), host("paris", 62, 67, 58, 71, 7.4e5, 1.8e6), host("oslo", 9, 6, 22, 18, 3.1e4, 8.8e4)]
-        for (name, open, range, palette, time, backdrop) in [
-            ("light", "tokyo", TimeRange.day, Palette.clay, "Mon 9:41", Color(hex: 0xEAD3C6)), ("dark", "paris", .week, .ocean, "Mon 21:41", Color(hex: 0x2C4258)),
+        let hosts = [host("tokyo", "Ubuntu", 155, 24, 41, 34, 4.2e5, 9.6e5), host("paris", "Debian", 62, 67, 58, 71, 7.4e5, 1.8e6), host("oslo", "Alpine", 9, 6, 22, 18, 3.1e4, 8.8e4)]
+        for (name, open, metric, range, palette, time, backdrop) in [
+            ("light", "tokyo", Metric.cpu, TimeRange.day, Palette.clay, "Mon 9:41", Color(hex: 0xEAD3C6)), ("dark", "paris", .network, .week, .ocean, "Mon 21:41", Color(hex: 0x2C4258)),
         ] {
             let store = MonitorStore(hub: ShowcaseHub(list: hosts))
             await store.refresh()
             store.toggle(open)
+            store.select(metric)
             store.select(range)
-            let panel = PanelView(controller: controller(store), preferences: preferences(.english, palette), isPinned: false, maxHeight: 720, openSettings: {}, openServers: {})
+            let panel = PanelView(controller: controller(store), preferences: preferences(.english, palette), isPinned: false, maxHeight: 836, openSettings: {}, openServers: {})
             try await draw(Showcase(panel: panel, time: time, backdrop: backdrop), "readme-\(name)", size: Showcase.size, dark: name == "dark")
         }
         let halves = try ["light", "dark"].map { try #require(NSImage(contentsOf: folder.appending(path: "readme-\($0).png"))) }
@@ -154,9 +176,49 @@ private struct Showcase: View {
     }
 
     @Test func loadingDoesNotChangeTheHeight() async throws {
-        let loading = try await drawPanel([host("tokyo", 2, 21, 34)], "loading", expand: "tokyo", isSlow: true)
-        let loaded = try await drawPanel([host("tokyo", 2, 21, 34)], "loaded", expand: "tokyo")
+        let loading = try await drawPanel([host("tokyo", 2, 21, 34)], "loading", expand: "tokyo", metric: .cpu, isSlow: true)
+        let loaded = try await drawPanel([host("tokyo", 2, 21, 34)], "loaded", expand: "tokyo", metric: .cpu)
         #expect(loading == loaded && loaded > 300)
+    }
+
+    /// Real clicks: the first one opens a card, then each metric shows and hides its own curve.
+    @Test func clicksOpenTheCardFirstAndThenTheCurves() async throws {
+        let store = MonitorStore(hub: SampleHub(list: [host("tokyo", 2, 21, 34), host("paris", 1, 25, 55)]))
+        await store.refresh()
+        let size = NSSize(width: PanelView.width, height: 900)
+        let hosting = FirstClickHostingView(rootView: PanelView(controller: controller(store), preferences: preferences(), isPinned: false, maxHeight: size.height, openSettings: {}, openServers: {}))
+        hosting.sizingOptions = []
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = hosting
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+        func click(_ x: CGFloat, _ y: CGFloat) async throws {
+            try await Task.sleep(for: .milliseconds(300))
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let event = NSEvent.mouseEvent(
+                    with: type, location: NSPoint(x: x, y: size.height - y), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+                window.sendEvent(try #require(event))
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let ringY: CGFloat = 106, cpuX: CGFloat = 63, memoryX: CGFloat = 145
+        try await click(cpuX, ringY)
+        #expect(store.expandedID == "tokyo" && store.metric == nil, "a ring in a closed card only opens it")
+        try await click(cpuX, ringY)
+        #expect(store.metric == .cpu)
+        try await click(memoryX, ringY)
+        #expect(store.expandedID == "tokyo" && store.metric == .memory)
+        try await click(memoryX, ringY)
+        #expect(store.expandedID == "tokyo" && store.metric == nil)
+        try await click(cpuX, 62)
+        #expect(store.expandedID == nil, "the name closes the card")
+    }
+
+    @Test func everyCurveIsEquallyHigh() async throws {
+        var heights: [CGFloat] = []
+        for metric in Metric.allCases { heights.append(try await drawPanel([host("tokyo", 2, 21, 34)], "curve-\(metric)", expand: "tokyo", metric: metric)) }
+        #expect(Set(heights).count == 1, "\(heights)")
     }
 
     @Test func manyHostsScrollInsideTheScreen() async throws {
@@ -191,6 +253,6 @@ private struct Showcase: View {
     @Test func servers() async throws {
         let store = MonitorStore(hub: SampleHub(list: [host("tokyo", 2, 21, 34), host("paris", 1, 25, 55)]))
         await store.refresh()
-        try await draw(ServersView(controller: controller(store), preferences: preferences()), "servers", size: NSSize(width: 460, height: 340), dark: true)
+        try await draw(ServersView(controller: controller(store), preferences: preferences()), "servers", size: NSSize(width: 460, height: 370), dark: true)
     }
 }

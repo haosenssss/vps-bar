@@ -2,7 +2,7 @@ import SwiftUI
 
 struct ChartSeries {
     let title: String
-    /// The level color applies to percentages only, traffic has no maximum to compare with.
+    let color: Color
     let isPercent: Bool
     let value: (Sample) -> Double
 
@@ -15,33 +15,17 @@ struct ChartView: View {
     let maximum: Double
     let range: TimeRange
     let now: Date
-    let accent: Color
     let strings: Strings
-    let current: Double?
-
-    @State private var hovered: Sample?
-
-    private static let height: CGFloat = 44
+    /// Shared, so charts below each other show the same moment.
+    @Binding var hovered: Sample?
 
     var body: some View {
-        VStack(spacing: 3) {
-            HStack {
-                Text(series.title).font(.poppins(11.5)).foregroundStyle(Theme.muted)
-                Spacer()
-                if let current {
-                    Text(series.text(current))
-                        .font(.poppins(12, series.isPercent ? .semibold : .medium)).monospacedDigit()
-                        .foregroundStyle(series.isPercent ? Theme.color(Level(percent: current)) : Theme.ink)
+        GeometryReader { geometry in
+            plot(in: geometry.size)
+                .contentShape(.rect)
+                .onContinuousHover { phase in
+                    if case .active(let location) = phase { hovered = nearest(to: location.x, width: geometry.size.width) } else { hovered = nil }
                 }
-            }
-            GeometryReader { geometry in
-                plot(in: geometry.size)
-                    .contentShape(.rect)
-                    .onContinuousHover { phase in
-                        if case .active(let location) = phase { hovered = nearest(to: location.x, width: geometry.size.width) } else { hovered = nil }
-                    }
-            }
-            .frame(height: Self.height)
         }
         .accessibilityElement(children: .combine)
     }
@@ -49,8 +33,8 @@ struct ChartView: View {
     private func plot(in size: CGSize) -> some View {
         ZStack(alignment: .topLeading) {
             ForEach(Array(runs.enumerated()), id: \.offset) { _, run in
-                area(run, size).fill(accent.opacity(0.14))
-                line(run, size).stroke(accent, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+                area(run, size).fill(series.color.opacity(0.14))
+                line(run, size).stroke(series.color, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
             }
             Rectangle().fill(Theme.line).frame(height: 1).offset(y: size.height - 1)
             if let hovered { marker(hovered, size) }
@@ -60,7 +44,7 @@ struct ChartView: View {
     @ViewBuilder private func marker(_ sample: Sample, _ size: CGSize) -> some View {
         let position = point(sample, size)
         Rectangle().fill(Theme.muted).frame(width: 1, height: size.height).offset(x: position.x)
-        Circle().fill(accent).stroke(Theme.surface, lineWidth: 2).frame(width: 8, height: 8).offset(x: position.x - 4, y: position.y - 4)
+        Circle().fill(series.color).stroke(Theme.card, lineWidth: 2).frame(width: 8, height: 8).offset(x: position.x - 4, y: position.y - 4)
         Text("\(series.text(series.value(sample))), \(strings.ago(now.timeIntervalSince(sample.date)))")
             .font(.poppins(10.5)).monospacedDigit()
             .foregroundStyle(Theme.surface)

@@ -41,8 +41,28 @@ struct Strings {
     var pending: String { pick("Waiting for data", "等待数据") }
     var pinned: String { pick("Pinned", "已固定") }
     var cpu: String { "CPU" }
-    var memory: String { pick("MEM", "内存") }
-    var disk: String { pick("DISK", "硬盘") }
+    var memory: String { pick("Memory", "内存") }
+    var disk: String { pick("Disk", "硬盘") }
+    var network: String { pick("Network", "网络") }
+    func name(_ metric: Metric) -> String {
+        switch metric {
+        case .cpu: cpu
+        case .memory: memory
+        case .disk: disk
+        case .network: network
+        }
+    }
+    func name(_ carrier: Carrier) -> String {
+        switch carrier {
+        case .telecom: pick("China Telecom", "电信")
+        case .unicom: pick("China Unicom", "联通")
+        case .mobile: pick("China Mobile", "移动")
+        }
+    }
+    var loss: String { pick("Packet loss", "丢包") }
+    var live: String { pick("Live", "实时") }
+    var country: String { pick("Country", "国家或地区") }
+    func onlineFor(_ time: TimeInterval) -> String { pick("Up \(duration(time))", "在线 \(duration(time))") }
     var download: String { pick("Download", "下载") }
     var upload: String { pick("Upload", "上传") }
     var now: String { pick("Now", "现在") }
@@ -106,8 +126,9 @@ struct Strings {
     }
     var serverName: String { pick("Name", "名字") }
     var serverAddress: String { pick("IP address", "IP 地址") }
+    var sshPort: String { pick("SSH port", "SSH 端口") }
     var rootPassword: String { pick("Root password", "root 密码") }
-    var badNameOrAddress: String { pick("Use letters, digits, dots and dashes for the name, and an IP address or host name with an optional :port", "名字只能用字母、数字、点和横线。地址填 IP 或域名，可以加 :端口") }
+    var badNameOrAddress: String { pick("Use letters, digits, dots and dashes for the name, an IP address or host name, and a port from 1 to 65535", "名字只能用字母、数字、点和横线。地址填 IP 或域名，端口填 1 到 65535") }
     func nameTaken(_ name: String) -> String { pick("\(name) is already another server in your SSH config", "SSH 配置里的 \(name) 已经是另一台服务器") }
     var passwordNeeded: String { pick("Enter the root password to set up this server", "请填写 root 密码，用来设置这台服务器") }
     func removeQuestion(_ name: String) -> String { pick("Remove \(name)?", "移除 \(name)？") }

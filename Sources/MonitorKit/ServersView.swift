@@ -6,9 +6,11 @@ struct ServersView: View {
     let preferences: Preferences
     @State private var name = ""
     @State private var address = ""
+    @State private var port = Self.defaultPort
     @State private var password = ""
     @State private var hostToRemove: MonitoredHost?
 
+    private static let defaultPort = "22"
     private var strings: Strings { preferences.strings }
     private var isBusy: Bool { controller.busyServer != nil }
 
@@ -33,6 +35,7 @@ struct ServersView: View {
                 .font(.poppins(11.5)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
             field(strings.serverName) { TextField("", text: $name) }
             field(strings.serverAddress) { TextField("", text: $address) }
+            field(strings.sshPort) { TextField("", text: $port).frame(width: 70) }
             field(strings.rootPassword) { SecureField("", text: $password) }
             HStack(spacing: 10) {
                 if let problem = controller.problem {
@@ -61,6 +64,7 @@ struct ServersView: View {
         VStack(spacing: 0) {
             Rectangle().fill(Theme.line).frame(height: 1)
             HStack(spacing: 8) {
+                flag(host.name)
                 Text(host.name).font(.poppins(13, .semibold)).foregroundStyle(Theme.ink)
                 if host.name == controller.hub { HubTag(strings: strings) }
                 Spacer()
@@ -73,13 +77,24 @@ struct ServersView: View {
         }
     }
 
+    private func flag(_ name: String) -> some View {
+        let locale = Locale(identifier: preferences.language.rawValue)
+        let regions = Locale.Region.isoRegions.filter { $0.identifier.count == 2 && $0.subRegions.isEmpty }
+            .map { (code: $0.identifier, name: locale.localizedString(forRegionCode: $0.identifier) ?? $0.identifier) }
+            .sorted { $0.name.compare($1.name, locale: locale) == .orderedAscending }
+        return Menu {
+            ForEach(regions, id: \.code) { region in Button("\(Format.flag(region.code)) \(region.name)") { controller.setCountry(region.code, of: name) } }
+        } label: { Text(controller.countries[name].map(Format.flag) ?? "🏳️").font(.system(size: 16)) }
+            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().accessibilityLabel(strings.country)
+    }
+
     private func trimmed(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private func add() {
         guard !isBusy, !trimmed(name).isEmpty else { return }
         Task {
-            guard await controller.add(name: trimmed(name), address: trimmed(address), password: password) else { return }
-            (name, address, password) = ("", "", "")
+            guard await controller.add(name: trimmed(name), address: trimmed(address), port: trimmed(port), password: password) else { return }
+            (name, address, port, password) = ("", "", Self.defaultPort, "")
         }
     }
 }

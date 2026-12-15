@@ -1,0 +1,6 @@
+FROM public.ecr.aws/docker/library/alpine:3.19
+RUN apk add -q openrc openssh-server && rc-update add sshd && sed -i '/getty/d' /etc/inittab \
+ && printf 'PermitRootLogin yes\nPort 2222\n' >> /etc/ssh/sshd_config \
+ && echo 'root:Throwaway pass"word' | chpasswd
+COPY --chmod=600 key.pub /root/.ssh/authorized_keys
+CMD ["/sbin/init"]

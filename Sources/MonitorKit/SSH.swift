@@ -50,13 +50,16 @@ struct SSH: Sendable {
         return SSHAddress(user: settings["user"] ?? "", hostname: settings["hostname"] ?? name, port: settings["port"] ?? "22")
     }
 
+    /// Alpine comes without bash.
+    private static let bash = "command -v bash >/dev/null || apk add -q bash </dev/null >&2 || exit 1; exec bash -s"
+
     /// Calls a function from remote.sh. Everything travels over stdin, so secrets never show up in a process list.
     @discardableResult
     func call(_ function: String, on name: String, _ variables: [String: String] = [:]) async throws -> String {
         let assignments = variables.map { "\($0.key)=\(Self.quoted($0.value))" }.joined(separator: "\n")
         // Commands in the script must not read the rest of the script as their input.
         let input = "\(assignments)\n\(try script())\n\(function) </dev/null\n"
-        let result = try await Command.run("/usr/bin/ssh", configArguments + Self.options + ["--", name, "bash -s"], input: input)
+        let result = try await Command.run("/usr/bin/ssh", configArguments + Self.options + ["--", name, Self.bash], input: input)
         guard result.status == 0 else {
             let reason = result.errors.split(whereSeparator: \.isNewline).last.map(String.init)
             throw HubError.message("\(name): \(reason ?? "failed with status \(result.status)")")

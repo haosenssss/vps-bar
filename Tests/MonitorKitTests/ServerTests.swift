@@ -59,12 +59,84 @@ struct ServerTests {
         // Adding it again must work after a clean removal.
         try await manager.add("host-test", hub: "hub-test", client: client)
         #expect(try await client.hosts().count == 2)
+        try await checkAlpineJoins(hub: "hub-test", client: client)
+        try await checkLiveNumbersAndLatency(client)
         await tunnel.close()
 
         try await checkMove(from: "hub-test", to: "host-test", password: password)
         try await checkMove(from: "host-test", to: "hub-test", password: password)
         try await checkThresholds(password: password)
         try await checkRestoreAfterTheHubDied(password: password)
+        try await checkAlpineLeaves(hub: "host-test", password: password)
+    }
+
+    private func checkLiveNumbersAndLatency(_ client: BeszelClient) async throws {
+        actor Counter {
+            var readings: [String: [Reading]] = [:]
+            func add(_ id: String, _ reading: Reading) { readings[id, default: []].append(reading) }
+        }
+        let hosts = try await client.hosts(), counter = Counter()
+        #expect(hosts.allSatisfy { $0.os != nil && ($0.details?.memoryTotal ?? 0) > 0 && ($0.details?.diskTotal ?? 0) > 0 })
+        let watching = Task { try await client.watch(hostIDs: hosts.map(\.id)) { await counter.add($0, $1) } }
+        try await Task.sleep(for: .seconds(8))
+        watching.cancel()
+        let readings = await counter.readings
+        #expect(Set(readings.keys) == Set(hosts.map(\.id)))
+        #expect(readings.values.allSatisfy { $0.count >= 4 && $0.allSatisfy { ($0.details?.memoryUsed ?? 0) > 0 } }, "about one every second")
+
+        // As if an older version had installed these two.
+        _ = try await shell("sed -i /CAP_NET_RAW/d /etc/systemd/system/beszel-agent.service", on: "host-test")
+        _ = try await shell("sed -i 's/; capabilities=.*//' /etc/init.d/beszel-agent", on: "alpine-test")
+        for host in hosts { for _ in 1...2 { try await ssh.call("allow_ping", on: host.name) } }
+        #expect(try await shell("grep -c CAP_NET_RAW /etc/systemd/system/beszel-agent.service", on: "host-test").output == "1")
+        for host in hosts {
+            let capabilities = try await shell("grep CapEff /proc/$(pidof beszel-agent)/status", on: host.name).output
+            #expect(capabilities.hasSuffix("0000000000002000"), "\(host.name) may send a ping and nothing else: \(capabilities)")
+        }
+        for _ in 1...2 { try await client.watchLatency(hostIDs: hosts.map(\.id)) }
+        #expect(try await client.monitors().count == hosts.count * Carrier.allCases.count, "the second call adds nothing")
+        try await Task.sleep(for: .seconds(130))
+        for host in hosts {
+            let probes = try await client.latency(hostID: host.id)
+            #expect(probes.count == Carrier.allCases.count)
+            #expect(probes.values.allSatisfy { !$0.isEmpty && ($0.combined?.delay ?? 0) > 0.1 && ($0.combined?.delay ?? 0) < 5000 }, "\(host.name): \(probes)")
+        }
+        #expect(try await ssh.call("country", on: "host-test").wholeMatch(of: /[A-Z][A-Z0-9]/) != nil)
+    }
+
+    /// Alpine has OpenRC instead of systemd and starts without bash. From here on it follows every move of the hub.
+    private func checkAlpineJoins(hub: String, client: BeszelClient) async throws {
+        func isUp() async throws -> Bool { try await client.hosts().first { $0.name == "alpine-test" }?.status == .up }
+        #expect(try await shell("command -v bash", on: "alpine-test").status != 0)
+        try await HubManager(ssh: ssh).add("alpine-test", hub: hub, client: client)
+        #expect(try await isUp())
+        let listening = try await shell("netstat -ltn | awk '{print $4}'", on: "alpine-test").output
+        #expect(listening.contains("127.0.0.1:45877") && !listening.contains("45876"))
+        #expect(try await shell("ps -o user,comm | grep -E ' (ssh|beszel-agent)$' | awk '{print $1}' | sort -u", on: "alpine-test").output == "beszel-a")
+        await #expect(throws: HubError.message("alpine-test: An agent is already installed here")) {
+            try await HubManager(ssh: ssh).add("alpine-test", hub: hub, client: client)
+        }
+
+        let processes = "pidof beszel-agent; pidof ssh"
+        let before = try await shell(processes, on: "alpine-test").output
+        _ = try await shell("kill -9 $(pidof beszel-agent) $(pidof ssh)", on: "alpine-test")
+        try await Task.sleep(for: .seconds(25))
+        let after = try await shell(processes, on: "alpine-test").output
+        #expect(after != before && after.split(separator: "\n").count == 2, "both come back after a crash")
+        #expect(try await isUp())
+
+        _ = try await Command.run("/usr/local/bin/docker", ["restart", "alpine-test"])
+        try await Task.sleep(for: .seconds(30))
+        #expect(try await isUp(), "both come back after a reboot")
+    }
+
+    private func checkAlpineLeaves(hub: String, password: String) async throws {
+        let (tunnel, client) = connect(hub, password)
+        let host = try #require(try await client.hosts().first { $0.name == "alpine-test" })
+        #expect(host.status == .up)
+        #expect(try await HubManager(ssh: ssh).remove(host, hub: hub, client: client) == nil)
+        #expect(try await shell("ls -d /opt/beszel* /etc/beszel* /var/lib/beszel* /etc/init.d/beszel* /etc/runlevels/*/beszel* 2>/dev/null; id beszel-agent; pidof beszel-agent ssh", on: "alpine-test").output == "")
+        await tunnel.close()
     }
 
     private func connect(_ name: String, _ password: String) -> (HubTunnel, BeszelClient) {
@@ -143,6 +215,9 @@ struct ServerTests {
         await #expect(throws: HubError.self) {
             _ = try await HubManager(ssh: ssh).move(from: "host-test", to: "host-test", connect: { throw HubError.message("never") }, report: { _ in })
         }
+        await #expect(throws: HubError.message("alpine-test: The hub needs a server with systemd, such as Debian or Ubuntu")) {
+            _ = try await HubManager(ssh: ssh).move(from: "host-test", to: "alpine-test", connect: { throw HubError.message("never") }, report: { _ in })
+        }
         // The restore above left the hub there.
         #expect(try await shell("systemctl is-active beszel-hub", on: "host-test").output == "active")
     }
@@ -159,23 +234,24 @@ struct ServerTests {
 
     /// What someone could do with the key of a broken-in server.
     private func checkTunnelAccountLimits() async throws {
-        let options = "-F none -i /etc/beszel-agent/tunnel_key -o UserKnownHostsFile=/etc/beszel-agent/known_hosts -o HostKeyAlias=beszel-hub -o BatchMode=yes"
+        let options = "-F none -p 2222 -i /etc/beszel-agent/tunnel_key -o UserKnownHostsFile=/etc/beszel-agent/known_hosts -o HostKeyAlias=beszel-hub -o BatchMode=yes"
         func attempt(_ arguments: String) async throws -> Command.Result {
             try await shell("timeout 10 ssh \(options) \(arguments)", on: "host-test")
         }
         let command = try await attempt("beszel-tunnel@hub-test id")
         #expect(command.status != 0 && !command.output.contains("uid="), "commands must not run")
-        #expect(try await attempt("-W 127.0.0.1:22 beszel-tunnel@hub-test").output == "", "only the hub port may be reached")
-        #expect(try await attempt("-W 127.0.0.1:22 beszel-tunnel@hub-test").status != 0)
-        #expect(try await attempt("-o ExitOnForwardFailure=yes -NR 127.0.0.1:9000:127.0.0.1:22 beszel-tunnel@hub-test").status == 255)
+        #expect(try await attempt("-W 127.0.0.1:2222 beszel-tunnel@hub-test").output == "", "only the hub port may be reached")
+        #expect(try await attempt("-W 127.0.0.1:2222 beszel-tunnel@hub-test").status != 0)
+        #expect(try await attempt("-o ExitOnForwardFailure=yes -NR 127.0.0.1:9000:127.0.0.1:2222 beszel-tunnel@hub-test").status == 255)
         #expect(try await attempt("root@hub-test id").status == 255, "the key must not open other accounts")
         let root = try await shell("echo still works", on: "hub-test")
         #expect(root.output == "still works")
     }
 
-    @Test func passwordIsUsedOnceToInstallAKey() async throws {
-        let published = try await Command.run("/usr/local/bin/docker", ["port", "host-test", "22"]).output
-        let server = try #require(NewServer(name: "typed-test", address: published))
+    @Test(arguments: ["host-test", "alpine-test"]) func passwordIsUsedOnceToInstallAKey(on container: String) async throws {
+        let published = try await Command.run("/usr/local/bin/docker", ["port", container, "2222"]).output
+        let port = try #require(published.split(separator: ":").last.map(String.init))
+        let server = try #require(NewServer(name: "typed-\(container)", address: "127.0.0.1", port: port))
         let askpass = URL(filePath: #filePath).appending(path: "../../../Scripts/askpass.sh").standardized.path()
         let config = try String(contentsOfFile: ssh.configPath, encoding: .utf8)
 
@@ -183,9 +259,9 @@ struct ServerTests {
         #expect(try String(contentsOfFile: ssh.configPath, encoding: .utf8) == config, "a wrong password changes nothing")
 
         try await ssh.enroll(server, password: "Throwaway pass\"word", askpass: askpass)
-        #expect(try ssh.isConfigured("typed-test"))
-        #expect(try await ssh.address(of: "typed-test") == SSHAddress(user: "root", hostname: "127.0.0.1", port: server.port))
-        #expect(try await shell("hostname", on: "typed-test").output == "host-test")
+        #expect(try ssh.isConfigured(server.name))
+        #expect(try await ssh.address(of: server.name) == SSHAddress(user: "root", hostname: "127.0.0.1", port: server.port))
+        #expect(try await shell("hostname", on: server.name).output == container)
         #expect(try String(contentsOfFile: ssh.configPath, encoding: .utf8).hasPrefix(config))
     }
 

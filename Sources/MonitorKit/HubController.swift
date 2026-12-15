@@ -8,7 +8,10 @@ final class HubController {
     private static let lostHostsKey = "lostHosts"
     private static let abandonedHubKey = "abandonedHub"
     private static let backedUpHostsKey = "backedUpHosts"
-    private static let backupCheckDelay = Duration.seconds(600)
+    private static let countriesKey = "countries"
+    private static let pingHostsKey = "pingHosts"
+    private static let choresDelay = Duration.seconds(600)
+    private static let connectingDelay = Duration.seconds(5)
 
     let store: MonitorStore
     private(set) var hub: String?
@@ -18,6 +21,12 @@ final class HubController {
     private(set) var moveStep: HubManager.MoveStep?
     /// Hosts that were off while the hub moved. They still look for the old one.
     private(set) var lostHosts: Set<String> { didSet { defaults.set(Array(lostHosts), forKey: Self.lostHostsKey) } }
+    /// Two letters by host name.
+    private(set) var countries: [String: String] { didSet { defaults.set(countries, forKey: Self.countriesKey) } }
+    /// Hosts whose agent may send a ping.
+    private var pingHosts: Set<String> { didSet { defaults.set(Array(pingHosts), forKey: Self.pingHostsKey) } }
+    /// Visited once per start, a server that does not answer would otherwise be called all day.
+    private var visitedHosts: Set<String> = []
     private(set) var lastBackup: Date?
     private(set) var backupProblem: String?
     private(set) var thresholds: [AlertKind: Double] = [:]
@@ -27,7 +36,7 @@ final class HubController {
     private(set) var telegramMessage: String?
 
     private let backups: BackupFolder
-    private var backupLoop: Task<Void, Never>?
+    private var chores: Task<Void, Never>?
     private let manager: HubManager
     private let defaults: UserDefaults
     private let strings: @MainActor () -> Strings
@@ -51,6 +60,8 @@ final class HubController {
         self.strings = strings
         hub = defaults.string(forKey: Self.hubKey)
         lostHosts = Set(defaults.stringArray(forKey: Self.lostHostsKey) ?? [])
+        pingHosts = Set(defaults.stringArray(forKey: Self.pingHostsKey) ?? [])
+        countries = defaults.dictionary(forKey: Self.countriesKey) as? [String: String] ?? [:]
         lastBackup = backups.latest?.date
     }
 
@@ -64,7 +75,7 @@ final class HubController {
             let tunnel = HubTunnel(ssh: manager.ssh, host: hub)
             self.tunnel = tunnel
             use(HubLogin(email: HubManager.email, password: password)) { try await tunnel.baseURL() }
-            keepBackups(of: hub)
+            startChores(hub)
         } catch {
             problem = describe(error)
         }
@@ -87,17 +98,43 @@ final class HubController {
         }
     }
 
-    // MARK: Backups
+    // MARK: Chores
 
-    private func keepBackups(of hub: String) {
-        backupLoop?.cancel()
-        backupLoop = Task { [weak self] in
+    /// What the app does by itself now and then.
+    private func startChores(_ hub: String) {
+        chores?.cancel()
+        chores = Task { [weak self] in
             while !Task.isCancelled {
-                await self?.backUpIfDue(hub)
-                try? await Task.sleep(for: Self.backupCheckDelay)
+                guard let isOnline = self.map({ $0.store.connection == .online }) else { return }
+                if isOnline {
+                    await self?.visitNewHosts()
+                    await self?.backUpIfDue(hub)
+                }
+                try? await Task.sleep(for: isOnline ? Self.choresDelay : Self.connectingDelay)
             }
         }
     }
+
+    /// Prepares the latency checks and finds the country for the flag.
+    private func visitNewHosts() async {
+        guard busyServer == nil else { return }
+        for name in store.hosts.filter({ $0.status == .up }).map(\.name) where !visitedHosts.contains(name) {
+            visitedHosts.insert(name)
+            do {
+                if !pingHosts.contains(name) {
+                    try await manager.ssh.call("allow_ping", on: name)
+                    pingHosts.insert(name)
+                }
+                if countries[name] == nil {
+                    let code = try await manager.ssh.call("country", on: name)
+                    if Locale.Region(code).isISORegion { countries[name] = code }
+                }
+            } catch { NSLog("Could not prepare \(name): \(error)") }
+        }
+        do { try await client?.watchLatency(hostIDs: store.hosts.filter { pingHosts.contains($0.name) }.map(\.id)) } catch { NSLog("Latency checks failed: \(error)") }
+    }
+
+    func setCountry(_ code: String, of name: String) { countries[name] = code }
 
     private func backUpIfDue(_ hub: String) async {
         // Without a connection there is nothing to copy, the panel already says so.
@@ -115,16 +152,16 @@ final class HubController {
     // MARK: Servers
 
     /// Sets up SSH first when an address is given. Returns whether everything worked.
-    func add(name: String, address: String, password: String) async -> Bool {
+    func add(name: String, address: String, port: String, password: String) async -> Bool {
         await change(name) {
-            if !address.isEmpty { try await enroll(name: name, address: address, password: password) }
+            if !address.isEmpty { try await enroll(name: name, address: address, port: port, password: password) }
             if client == nil { try await installHub(on: name) }
             try await addToHub(name)
         }
     }
 
-    private func enroll(name: String, address: String, password: String) async throws {
-        guard let server = NewServer(name: name, address: address) else { throw HubError.message(strings().badNameOrAddress) }
+    private func enroll(name: String, address: String, port: String, password: String) async throws {
+        guard let server = NewServer(name: name, address: address, port: port) else { throw HubError.message(strings().badNameOrAddress) }
         if try manager.ssh.isConfigured(name) {
             // A second attempt after SSH already worked the first time.
             let known = try await manager.ssh.address(of: name)
@@ -200,6 +237,9 @@ final class HubController {
             try? await removeAbandonedHub(on: host.name)
             let leftover = try await manager.remove(host, hub: hub, client: client)
             lostHosts.remove(host.name)
+            pingHosts.remove(host.name)
+            visitedHosts.remove(host.name)
+            countries[host.name] = nil
             await store.refresh()
             if let leftover { throw HubError.message(strings().agentLeftBehind(leftover)) }
         }
@@ -215,6 +255,7 @@ final class HubController {
     private func addToHub(_ name: String) async throws {
         guard let client, let hub else { return }
         try await manager.add(name, hub: hub, client: client)
+        pingHosts.insert(name)
         await store.refresh()
     }
 
@@ -224,6 +265,7 @@ final class HubController {
         problem = nil
         do { try await work() } catch { problem = describe(error) }
         busyServer = nil
+        Task { await visitNewHosts() }
         return problem == nil
     }
 

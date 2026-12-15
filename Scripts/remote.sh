@@ -15,9 +15,12 @@ AGENT_CONF=/etc/beszel-agent
 
 die() { echo "$*" >&2; exit 1; }
 
+# The agent and its tunnel also run with OpenRC, the service manager of Alpine. The hub needs systemd.
+has_systemd() { [ -d /run/systemd/system ]; }
+
 require_server() {
   [ "$(id -u)" = 0 ] || die "This needs root access"
-  [ -d /run/systemd/system ] || die "This needs a Linux server with systemd"
+  has_systemd || [ -e /run/openrc/softlevel ] || die "This needs a Linux server with systemd or OpenRC"
   for tool in curl sha256sum tar ssh-keygen; do command -v "$tool" >/dev/null || die "$tool is not installed"; done
 }
 
@@ -42,7 +45,7 @@ download() {
   temp=$(mktemp -d)
   curl -fsSL --retry 5 --retry-all-errors --connect-timeout 15 --max-time 300 -o "$temp/file.tar.gz" \
     "https://github.com/henrygd/beszel/releases/download/v$VERSION/$name.tar.gz" || { rm -rf "$temp"; die "Could not download $name"; }
-  echo "$(checksum "$name")  $temp/file.tar.gz" | sha256sum -c --quiet - >&2 || { rm -rf "$temp"; die "The download of $name is damaged"; }
+  echo "$(checksum "$name")  $temp/file.tar.gz" | sha256sum -c - >&2 || { rm -rf "$temp"; die "The download of $name is damaged"; }
   tar -xzf "$temp/file.tar.gz" -C "$temp" "$1"
   install -D -o root -g root -m 755 "$temp/$1" "$2/$1"
   rm -rf "$temp"
@@ -59,6 +62,49 @@ wait_for() {
     [ "$left" -gt 0 ] || return 1
     sleep 1
   done
+}
+
+service_file() { if has_systemd; then echo "/etc/systemd/system/$1.service"; else echo "/etc/init.d/$1"; fi; }
+
+# openrc_service <name> <command> <arguments> <seconds before a restart> <more lines>
+openrc_service() {
+  cat >"/etc/init.d/$1" <<SCRIPT
+#!/sbin/openrc-run
+supervisor=supervise-daemon
+command=$2
+command_args="$3"
+command_user=beszel-agent
+respawn_delay=$4
+respawn_max=0
+no_new_privs=yes
+error_logger="logger -t $1"
+$5
+depend() { after net; }
+SCRIPT
+  chmod 755 "/etc/init.d/$1"
+}
+
+# Starts a service with its current settings, now and after every boot.
+start_service() {
+  if has_systemd; then
+    systemctl daemon-reload
+    systemctl enable "$1" >&2
+    systemctl restart "$1"
+  else
+    rc-update -q add "$1" default >&2
+    rc-service -q "$1" restart >&2
+  fi
+}
+
+remove_service() {
+  if has_systemd; then
+    systemctl disable --now "$1" >/dev/null 2>&1 || true
+  else
+    rc-service -q "$1" stop >/dev/null 2>&1 || true
+    rc-update -q del "$1" >/dev/null 2>&1 || true
+  fi
+  rm -f "$(service_file "$1")"
+  ! has_systemd || systemctl daemon-reload
 }
 
 hub_is_healthy() { curl -fsS --noproxy '*' --max-time 3 "http://127.0.0.1:$HUB_PORT/api/health"; }
@@ -99,6 +145,7 @@ undo_hub() {
 
 require_free_for_hub() {
   require_server
+  has_systemd || die "The hub needs a server with systemd, such as Debian or Ubuntu"
   [ ! -e /etc/systemd/system/beszel-hub.service ] || die "A hub is already installed here"
   [ ! -e "$HUB_DATA" ] || die "$HUB_DATA already exists, move it away first"
   ! (exec 3<>"/dev/tcp/127.0.0.1/$HUB_PORT") 2>/dev/null || die "Port $HUB_PORT is already in use"
@@ -213,6 +260,9 @@ forget_key() {
   printf '%s' "${rest:+$rest$'\n'}" >"$HUB_CONF/tunnel_keys"
 }
 
+# Prints the two letters of the country this server is in, as Cloudflare sees it.
+country() { curl -fsS --max-time 8 https://1.1.1.1/cdn-cgi/trace | sed -n 's/^loc=//p'; }
+
 # NAME
 revoke_host() {
   require_server
@@ -222,8 +272,9 @@ revoke_host() {
 
 # Prints the public key this server will use for its tunnel.
 prepare_host() {
+  ! command -v apk >/dev/null || apk add -q curl openssh-client shadow >&2
   require_server
-  [ ! -e /etc/systemd/system/beszel-agent.service ] || die "An agent is already installed here"
+  [ ! -e "$(service_file beszel-agent)" ] || die "An agent is already installed here"
   tunnel_key
 }
 
@@ -245,7 +296,13 @@ install_tunnel() {
   require_key "$HUB_HOST_KEY"
   echo "beszel-hub $HUB_HOST_KEY" >"$AGENT_CONF/known_hosts"
   chmod 644 "$AGENT_CONF/known_hosts"
-  cat >/etc/systemd/system/beszel-tunnel.service <<UNIT
+  local options="-F none -NT -i $AGENT_CONF/tunnel_key -p $HUB_SSH_PORT -L 127.0.0.1:$TUNNEL_PORT:127.0.0.1:$HUB_PORT \
+-o IdentitiesOnly=yes -o BatchMode=yes -o ExitOnForwardFailure=yes -o ConnectTimeout=15 \
+-o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+-o StrictHostKeyChecking=yes -o HostKeyAlias=beszel-hub -o HostKeyAlgorithms=ssh-ed25519 \
+-o UserKnownHostsFile=$AGENT_CONF/known_hosts -o GlobalKnownHostsFile=/dev/null beszel-tunnel@$HUB_ADDRESS"
+  if has_systemd; then
+    cat >/etc/systemd/system/beszel-tunnel.service <<UNIT
 [Unit]
 Description=SSH tunnel to the Beszel hub
 After=network-online.target
@@ -253,12 +310,7 @@ Wants=network-online.target
 
 [Service]
 User=beszel-agent
-ExecStart=/usr/bin/ssh -F none -NT -i $AGENT_CONF/tunnel_key -p $HUB_SSH_PORT -L 127.0.0.1:$TUNNEL_PORT:127.0.0.1:$HUB_PORT \\
-  -o IdentitiesOnly=yes -o BatchMode=yes -o ExitOnForwardFailure=yes -o ConnectTimeout=15 \\
-  -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \\
-  -o StrictHostKeyChecking=yes -o HostKeyAlias=beszel-hub -o HostKeyAlgorithms=ssh-ed25519 \\
-  -o UserKnownHostsFile=$AGENT_CONF/known_hosts -o GlobalKnownHostsFile=/dev/null \\
-  beszel-tunnel@$HUB_ADDRESS
+ExecStart=/usr/bin/ssh $options
 Restart=always
 RestartSec=10
 NoNewPrivileges=yes
@@ -269,11 +321,12 @@ PrivateTmp=yes
 [Install]
 WantedBy=multi-user.target
 UNIT
-  systemctl daemon-reload
-  systemctl enable beszel-tunnel >&2
-  systemctl restart beszel-tunnel
+  else
+    openrc_service beszel-tunnel /usr/bin/ssh "$options" 10 ""
+  fi
+  start_service beszel-tunnel
   if ! wait_for 30 tunnel_is_open; then
-    journalctl -u beszel-tunnel -n 3 --no-pager -o cat >&2
+    ! has_systemd || journalctl -u beszel-tunnel -n 3 --no-pager -o cat >&2
     die "This server could not reach the hub at $HUB_ADDRESS:$HUB_SSH_PORT"
   fi
 }
@@ -288,7 +341,8 @@ install_agent() {
   [ "$IS_HUB" != yes ] || port=$HUB_PORT
   download beszel-agent "$AGENT_DIR"
   (umask 077; printf '%s\n' "KEY=\"$HUB_KEY\"" "TOKEN=$TOKEN" "HUB_URL=http://127.0.0.1:$port" "SYSTEM_NAME=$NAME" DISABLE_SSH=true >"$AGENT_CONF/agent.env")
-  cat >/etc/systemd/system/beszel-agent.service <<UNIT
+  if has_systemd; then
+    cat >/etc/systemd/system/beszel-agent.service <<UNIT
 [Unit]
 Description=Beszel agent
 After=network-online.target beszel-tunnel.service
@@ -301,6 +355,7 @@ StateDirectory=beszel-agent
 ExecStart=$AGENT_DIR/beszel-agent
 Restart=always
 RestartSec=5
+AmbientCapabilities=CAP_NET_RAW
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
@@ -309,10 +364,24 @@ PrivateTmp=yes
 [Install]
 WantedBy=multi-user.target
 UNIT
-  systemctl daemon-reload
-  systemctl enable beszel-agent >&2
-  systemctl restart beszel-agent
-  wait_for 5 systemctl is-active --quiet beszel-agent || { journalctl -u beszel-agent -n 5 --no-pager -o cat >&2; die "The agent did not start"; }
+  else
+    install -d -o beszel-agent -g beszel-agent /var/lib/beszel-agent
+    openrc_service beszel-agent "$AGENT_DIR/beszel-agent" "" 5 "set -a; . $AGENT_CONF/agent.env; set +a; capabilities=^cap_net_raw"
+  fi
+  start_service beszel-agent
+  # OpenRC only knows its supervisor. The app waits for the first data anyway.
+  ! has_systemd || wait_for 5 systemctl is-active --quiet beszel-agent || { journalctl -u beszel-agent -n 5 --no-pager -o cat >&2; die "The agent did not start"; }
+}
+
+# Agents from before version 0.2 may not send a ping, which measures the delay.
+allow_ping() {
+  require_server
+  local file
+  file=$(service_file beszel-agent)
+  [ -e "$file" ] || die "There is no agent here"
+  ! grep -qi 'cap_net_raw' "$file" || return 0
+  if has_systemd; then sed -i 's/^NoNewPrivileges=/AmbientCapabilities=CAP_NET_RAW\n&/' "$file"; else echo 'capabilities=^cap_net_raw' >>"$file"; fi
+  start_service beszel-agent
 }
 
 # IS_HUB. Sends an installed agent to the hub on this server or through the tunnel.
@@ -322,19 +391,16 @@ point_agent() {
   local port=$TUNNEL_PORT
   if [ "$IS_HUB" = yes ]; then
     port=$HUB_PORT
-    systemctl disable --now beszel-tunnel >/dev/null 2>&1 || true
-    rm -f /etc/systemd/system/beszel-tunnel.service
-    systemctl daemon-reload
+    remove_service beszel-tunnel
   fi
   sed -i "s#^HUB_URL=.*#HUB_URL=http://127.0.0.1:$port#" "$AGENT_CONF/agent.env"
-  systemctl restart beszel-agent
+  start_service beszel-agent
 }
 
 remove_agent() {
   require_server
-  systemctl disable --now beszel-agent beszel-tunnel >/dev/null 2>&1 || true
-  rm -f /etc/systemd/system/beszel-agent.service /etc/systemd/system/beszel-tunnel.service
-  systemctl daemon-reload
+  remove_service beszel-agent
+  remove_service beszel-tunnel
   rm -rf "$AGENT_DIR" "$AGENT_CONF" /var/lib/beszel-agent
   userdel beszel-agent 2>/dev/null || true
 }

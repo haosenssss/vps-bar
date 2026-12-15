@@ -8,8 +8,8 @@ public enum Level: Sendable {
 
     /// Uses the rounded value so the color always agrees with the number on screen.
     init(percent: Double) {
-        let shown = Int(percent.rounded())
-        self = shown >= Self.highAt ? .high : shown >= Self.warnAt ? .warn : .ok
+        let shown = (percent * 10).rounded() / 10
+        self = shown >= Double(Self.highAt) ? .high : shown >= Double(Self.warnAt) ? .warn : .ok
     }
 }
 
@@ -26,6 +26,17 @@ public struct Sample: Equatable, Sendable {
     let received: Double
 }
 
+/// The numbers behind the percentages, all sizes in bytes.
+struct Details: Equatable, Sendable {
+    let memoryUsed, memoryTotal: Double
+    let diskUsed, diskTotal: Double
+}
+
+struct Reading: Equatable, Sendable {
+    let sample: Sample
+    let details: Details?
+}
+
 public struct MonitoredHost: Equatable, Identifiable, Sendable {
     public enum Status: String, Sendable { case up, down, paused, pending }
 
@@ -33,8 +44,52 @@ public struct MonitoredHost: Equatable, Identifiable, Sendable {
     let name: String
     let status: Status
     let uptime: TimeInterval
-    let latest: Sample?
+    var latest: Sample?
     let hasTriggeredAlert: Bool
+    var details: Details?
+    var os: String?
+}
+
+/// What a card shows, and what can be opened as a curve.
+enum Metric: CaseIterable, Sendable { case cpu, memory, disk, network }
+
+/// The three networks in China, each with a public test server in Shanghai.
+enum Carrier: String, CaseIterable, Sendable {
+    case telecom = "ct", unicom = "cu", mobile = "cm"
+
+    var target: String { "sh-\(rawValue)-v4.ip.zstaticcdn.com" }
+}
+
+/// How often a target answered within a minute.
+struct Probe: Equatable, Sendable {
+    let date: Date
+    let total: Int
+    let answered: Int
+    /// All answers together.
+    let milliseconds: Double
+}
+
+struct Latency: Equatable, Sendable {
+    /// The average, nil when nothing answered.
+    let delay: Double?
+    let loss: Double
+}
+
+extension Array where Element == Probe {
+    static var slotCount: Int { 20 }
+    static var slotLength: TimeInterval { 3600 / Double(slotCount) }
+
+    var combined: Latency? {
+        let total = reduce(0) { $0 + $1.total }, answered = reduce(0) { $0 + $1.answered }
+        guard total > 0 else { return nil }
+        return Latency(delay: answered > 0 ? reduce(0) { $0 + $1.milliseconds } / Double(answered) : nil, loss: 100 * Double(total - answered) / Double(total))
+    }
+
+    /// The last hour in equal parts, oldest first. A part without a measurement is nil.
+    func slots(now: Date) -> [Latency?] {
+        let groups = Dictionary(grouping: self) { Int((now.timeIntervalSince($0.date) / Self.slotLength).rounded(.down)) }
+        return (0..<Self.slotCount).reversed().map { groups[$0]?.combined }
+    }
 }
 
 enum TimeRange: String, CaseIterable, Sendable {

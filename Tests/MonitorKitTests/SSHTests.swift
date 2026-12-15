@@ -19,12 +19,15 @@ import Testing
 }
 
 @Test func readsTypedServers() {
-    func server(_ address: String, name: String = "oslo") -> String? { NewServer(name: name, address: address).map { "\($0.hostname) \($0.port)" } }
+    func server(_ address: String, port: String = "22", name: String = "oslo") -> String? {
+        NewServer(name: name, address: address, port: port).map { "\($0.hostname) \($0.port)" }
+    }
     #expect(server("203.0.113.10") == "203.0.113.10 22")
-    #expect(server("203.0.113.10:2222") == "203.0.113.10 2222")
+    #expect(server("203.0.113.10", port: "2222") == "203.0.113.10 2222")
     #expect(server("vps.example.com") == "vps.example.com 22")
-    #expect(server("2001:db8::1") == "2001:db8::1 22")
-    for bad in ["", "-oProxyCommand=x", "a b", "host:", "host:99999", ":22", "a;b", "a\nb"] { #expect(server(bad) == nil, "\(bad)") }
+    #expect(server("2001:db8::1", port: "2222") == "2001:db8::1 2222")
+    for bad in ["", "-oProxyCommand=x", "a b", "host:", "host:2222", ":22", "a;b", "a\nb"] { #expect(server(bad) == nil, "\(bad)") }
+    for bad in ["", "0", "-1", "99999", "22 ", "ssh", "22\nUser x"] { #expect(server("203.0.113.10", port: bad) == nil, "\(bad)") }
     for bad in ["", "-x", "a b", "a/b", "../x", "a\nHost b"] { #expect(server("203.0.113.10", name: bad) == nil, "\(bad)") }
 }
 

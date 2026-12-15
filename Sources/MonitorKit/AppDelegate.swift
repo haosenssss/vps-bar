@@ -40,7 +40,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let arguments = CommandLine.arguments
         Task {
             for (flag, server) in zip(arguments, arguments.dropFirst()) {
-                if flag == "--add-host" { _ = await controller.add(name: server, address: "", password: "") }
+                if flag == "--add-host" { _ = await controller.add(name: server, address: "", port: "", password: "") }
             }
         }
     }

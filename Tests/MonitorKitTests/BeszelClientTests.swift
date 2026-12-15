@@ -42,9 +42,10 @@ private let systems = """
             if path.hasSuffix("auth-with-password") { return (200, #"{"token":"t","record":{}}"#) }
             guard request.value(forHTTPHeaderField: "Authorization") == "t", tokenIsValid() else { return (401, "{}") }
             if path.contains("/systems/") { return (200, systems) }
+            if path.contains("/system_details/") { return (200, #"{"items":[{"id":"a1","os_name":"Ubuntu 24.04.4 LTS"}]}"#) }
             if path.contains("/alerts/") { return (200, #"{"items":[{"system":"b2"}]}"#) }
             if query.contains("'a1'") {
-                return (200, #"{"items":[{"created":"2026-12-13 11:24:53.077Z","stats":{"cpu":2.1,"mp":21.4,"dp":34,"b":[800000,1200000]}}]}"#)
+                return (200, #"{"items":[{"created":"2026-12-13 11:24:53.077Z","stats":{"cpu":2.1,"mp":21.4,"dp":34,"b":[800000,1200000],"mem":[2062295040,495185920,1181564928,0],"d":19.5,"du":6.5}}]}"#)
             }
             // A host that sent no traffic has no "b" field.
             if query.contains("'b2'") { return (200, #"{"items":[{"created":"2026-12-13 10:00:00.000Z","stats":{"cpu":1,"mp":25,"dp":55}}]}"#) }
@@ -62,6 +63,10 @@ private let systems = """
         #expect(hosts[0].latest?.sent == 800_000 && hosts[0].latest?.received == 1_200_000)
         #expect(hosts[1].latest?.received == 0)
         #expect(hosts[2].latest == nil)
+        #expect(hosts[0].os == "Ubuntu 24.04.4 LTS" && hosts[1].os == nil)
+        let details = try #require(hosts[0].details)
+        #expect(details.memoryUsed == 495_185_920 && details.memoryTotal == 2_062_295_040)
+        #expect(details.diskUsed == 6.5 * 1_073_741_824 && details.diskTotal == 19.5 * 1_073_741_824)
         #expect(abs(hosts[0].latest!.date.timeIntervalSince1970 - 1_797_161_093.077) < 0.01)
     }
 
@@ -81,6 +86,53 @@ private let systems = """
     @Test func serverErrorIsNotAnEmptyList() async {
         StubProtocol.respond = { $0.url!.path.hasSuffix("auth-with-password") ? (200, #"{"token":"t"}"#) : (502, "bad gateway") }
         await #expect(throws: HubError.self) { try await client().hosts() }
+    }
+
+    @Test func addsOnlyTheMissingLatencyChecks() async throws {
+        nonisolated(unsafe) var added: [String] = []
+        let existing = Carrier.allCases.map { #"{"id":"m","system":"a1","target":"\#($0.target)"}"# } + [#"{"id":"m","system":"b2","target":"\#(Carrier.telecom.target)"}"#]
+        StubProtocol.respond = { request in
+            let path = request.url!.path
+            if path.hasSuffix("auth-with-password") { return (200, #"{"token":"t"}"#) }
+            if request.httpMethod == "POST" { added.append(path); return (200, "{}") }
+            return (200, #"{"items":[\#(existing.joined(separator: ","))]}"#)
+        }
+        try await client().watchLatency(hostIDs: ["a1", "b2"])
+        #expect(added == Array(repeating: "/api/collections/network_monitors/records", count: 2))
+    }
+
+    @Test func readsLatencyPerCarrier() async throws {
+        StubProtocol.respond = { request in
+            let path = request.url!.path
+            if path.hasSuffix("auth-with-password") { return (200, #"{"token":"t"}"#) }
+            if path.contains("/network_monitors/") {
+                return (200, #"{"items":[{"id":"m1","system":"a1","target":"\#(Carrier.mobile.target)"},{"id":"m2","system":"a1","target":"example.com"}]}"#)
+            }
+            return (200, #"{"items":[{"monitor":"m1","created":1797161093077,"total_count":2,"success_count":1,"res_sum":84000},{"monitor":"m2","created":1797161093077,"total_count":2}]}"#)
+        }
+        let probes = try await client().latency(hostID: "a1")
+        #expect(probes == [.mobile: [Probe(date: Date(timeIntervalSince1970: 1_797_161_093.077), total: 2, answered: 1, milliseconds: 84)]])
+    }
+
+    @Test func readsTheLiveFeed() async throws {
+        let topic = BeszelClient.liveTopic("a1")
+        #expect(topic == "rt_metrics?options=%7B%22query%22%3A%7B%22system%22%3A%22a1%22%7D%7D")
+        nonisolated(unsafe) var subscribed = false
+        StubProtocol.respond = { request in
+            let path = request.url!.path
+            if path.hasSuffix("auth-with-password") { return (200, #"{"token":"t"}"#) }
+            if request.httpMethod == "POST" { subscribed = request.value(forHTTPHeaderField: "Authorization") == "t"; return (204, "") }
+            return (200, "id:c1\nevent:PB_CONNECT\ndata:{\"clientId\":\"c1\"}\n\nid:c1\nevent:\(topic)\ndata:{\"stats\":{\"cpu\":7,\"mp\":1,\"dp\":2,\"b\":[5,6]},\"info\":{}}\n\nevent:other\ndata:{}\n\n")
+        }
+        let readings = Readings()
+        try await client().watch(hostIDs: ["a1"]) { await readings.add($0, $1) }
+        #expect(subscribed)
+        #expect(await readings.list == ["a1 7.0 5.0"])
+    }
+
+    private actor Readings {
+        var list: [String] = []
+        func add(_ id: String, _ reading: Reading) { list.append("\(id) \(reading.sample.cpu) \(reading.sample.sent)") }
     }
 
     @Test func showsAThresholdOnlyWhenAllHostsShareIt() async throws {

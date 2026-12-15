@@ -17,14 +17,21 @@ final class MonitorStore {
     private(set) var lastUpdate: Date?
     private(set) var isPanelOpen = false
     private(set) var expandedID: String?
+    /// The curve shown in the open card.
+    private(set) var metric: Metric?
     private(set) var range = TimeRange.day
     /// The curves of the open host. All ranges are loaded together, so switching between them does not wait.
     private var histories: [TimeRange: History] = [:]
     var history: History { histories[range] ?? .loading }
+    private(set) var latency: [Carrier: [Probe]] = [:]
+    /// The numbers change every second while the panel is open.
+    private(set) var isLive = false
 
     private var hub: (any HubReading)?
     private var failures = 0
     private var loop: Task<Void, Never>?
+    private var watching: Task<Void, Never>?
+    private var watchedIDs: [String] = []
 
     init(hub: (any HubReading)?) {
         self.hub = hub
@@ -32,6 +39,7 @@ final class MonitorStore {
     }
 
     func connect(_ newHub: any HubReading) {
+        stopWatching()
         hub = newHub
         failures = 0
         connection = .connecting
@@ -73,30 +81,43 @@ final class MonitorStore {
         }
     }
 
-    func stop() { loop?.cancel() }
+    func stop() {
+        loop?.cancel()
+        stopWatching()
+    }
 
     func setPanelOpen(_ isOpen: Bool) {
         guard isOpen != isPanelOpen else { return }
         isPanelOpen = isOpen
-        if isOpen { start() }
+        if isOpen { start() } else { stopWatching() }
     }
 
     func toggle(_ hostID: String) {
         expandedID = expandedID == hostID ? nil : hostID
+        metric = nil
         histories = [:]
+        latency = [:]
     }
 
     func select(_ newRange: TimeRange) { range = newRange }
+    func select(_ newMetric: Metric) { metric = metric == newMetric ? nil : newMetric }
 
     func refresh() async {
         guard let hub else { return }
         do {
             let latest = try await hub.hosts()
             guard !Task.isCancelled else { return }
-            hosts = latest
+            hosts = latest.map { host in
+                // What came live is newer than the last record.
+                guard let shown = hosts.first(where: { $0.id == host.id }), let old = shown.latest, let new = host.latest, old.date > new.date else { return host }
+                var host = host
+                (host.latest, host.details) = (old, shown.details)
+                return host
+            }
             lastUpdate = .now
             failures = 0
             connection = .online
+            watch()
         } catch {
             // A cancelled update was replaced by a newer one, so it says nothing about the hub.
             guard !Task.isCancelled else { return }
@@ -107,8 +128,37 @@ final class MonitorStore {
         if isPanelOpen, expandedID != nil { await loadHistory() }
     }
 
+    /// The next update starts it again when the connection was lost or a host came or went.
+    private func watch() {
+        let ids = hosts.filter { $0.status == .up }.map(\.id)
+        guard let hub, isPanelOpen, watching == nil || ids != watchedIDs else { return }
+        stopWatching()
+        guard !ids.isEmpty else { return }
+        watchedIDs = ids
+        watching = Task { [weak self] in
+            do {
+                try await hub.watch(hostIDs: ids) { [weak self] in await self?.show($1, of: $0) }
+            } catch { if !Task.isCancelled { NSLog("Live data ended: \(error)") } }
+            if !Task.isCancelled { self?.stopWatching() }
+        }
+    }
+
+    private func stopWatching() {
+        watching?.cancel()
+        watching = nil
+        isLive = false
+    }
+
+    private func show(_ reading: Reading, of hostID: String) {
+        guard isPanelOpen, let index = hosts.firstIndex(where: { $0.id == hostID }) else { return }
+        (hosts[index].latest, hosts[index].details) = (reading.sample, reading.details)
+        lastUpdate = .now
+        isLive = true
+    }
+
     func loadHistory() async {
         guard let hub, let hostID = expandedID else { return }
+        async let latencyLoaded: Void = loadLatency(hub, hostID)
         await withTaskGroup(of: (TimeRange, [Sample]?).self) { group in
             for range in TimeRange.allCases {
                 group.addTask {
@@ -125,5 +175,13 @@ final class MonitorStore {
                 if let samples { histories[range] = .loaded(samples) } else if histories[range] == nil { histories[range] = .failed }
             }
         }
+        await latencyLoaded
+    }
+
+    private func loadLatency(_ hub: any HubReading, _ hostID: String) async {
+        do {
+            let probes = try await hub.latency(hostID: hostID)
+            if hostID == expandedID { latency = probes }
+        } catch { NSLog("Latency failed: \(error)") }
     }
 }
