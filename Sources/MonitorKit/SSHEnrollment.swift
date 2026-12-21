@@ -115,7 +115,7 @@ extension SSH {
 
     /// The key the app makes for a server, next to the config.
     private func keyFile(for name: String) -> String {
-        URL(filePath: configPath).deletingLastPathComponent().appending(path: "\(name)_ed25519").path()
+        URL(filePath: configPath).deletingLastPathComponent().appending(path: "\(name)_ed25519").path(percentEncoded: false)
     }
 
     /// Exactly what the app writes, `forget` recognizes it by that.

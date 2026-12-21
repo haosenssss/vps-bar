@@ -129,7 +129,7 @@ private struct Showcase: View {
         let defaults = UserDefaults(suiteName: "snapshot")!
         defaults.set("tokyo", forKey: "hub")
         defaults.set(["tokyo": "JP", "paris": "FR", "oslo": "NO"], forKey: "countries")
-        return HubController(store: store, manager: HubManager(ssh: SSH(configFile: folder.appending(path: "config").path())), backups: BackupFolder(url: folder.appending(path: "backups")), defaults: defaults) { Strings(language) }
+        return HubController(store: store, manager: HubManager(ssh: SSH(configFile: folder.appending(path: "config").path(percentEncoded: false))), backups: BackupFolder(url: folder.appending(path: "backups")), defaults: defaults) { Strings(language) }
     }
 
     private func drawPanel(_ hosts: [MonitoredHost], _ name: String, expand: String? = nil, metric: Metric? = nil, dark: Bool = false, language: Language = .english, palette: Palette = .clay, height: CGFloat = 900, isSlow: Bool = false) async throws -> CGFloat {

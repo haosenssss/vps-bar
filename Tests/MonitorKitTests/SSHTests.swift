@@ -65,7 +65,7 @@ import Testing
     let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
-    let dir = folder.path(), knownHosts = "\(dir)/known_hosts"
+    let dir = folder.path(percentEncoded: false), knownHosts = "\(dir)/known_hosts"
     _ = try await Command.run("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", "\(dir)/host"])
     let hostKey = try String(contentsOfFile: "\(dir)/host.pub", encoding: .utf8).split(separator: " ").prefix(2).joined(separator: " ")
     func added(_ name: String, _ hostname: String, _ port: String) -> String {

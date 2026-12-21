@@ -252,7 +252,7 @@ struct ServerTests {
         let published = try await Command.run("/usr/local/bin/docker", ["port", container, "2222"]).output
         let port = try #require(published.split(separator: ":").last.map(String.init))
         let server = try #require(NewServer(name: "typed-\(container)", address: "127.0.0.1", port: port))
-        let askpass = URL(filePath: #filePath).appending(path: "../../../Scripts/askpass.sh").standardized.path()
+        let askpass = URL(filePath: #filePath).appending(path: "../../../Scripts/askpass.sh").standardized.path(percentEncoded: false)
         let config = try String(contentsOfFile: ssh.configPath, encoding: .utf8)
 
         await #expect(throws: HubError.self) { try await ssh.enroll(server, password: "wrong", askpass: askpass) }
@@ -270,11 +270,11 @@ struct ServerTests {
         let published = try await Command.run("/usr/local/bin/docker", ["port", "host-test", "2222"]).output
         let port = try #require(published.split(separator: ":").last.map(String.init))
         let server = try #require(NewServer(name: "again", address: "127.0.0.1", port: port))
-        let askpass = URL(filePath: #filePath).appending(path: "../../../Scripts/askpass.sh").standardized.path()
+        let askpass = URL(filePath: #filePath).appending(path: "../../../Scripts/askpass.sh").standardized.path(percentEncoded: false)
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        let config = folder.appending(path: "config").path(), knownHosts = folder.appending(path: "known_hosts").path()
+        let config = folder.appending(path: "config").path(percentEncoded: false), knownHosts = folder.appending(path: "known_hosts").path(percentEncoded: false)
         // Unlike the other tests, host keys are checked here.
         try "UserKnownHostsFile \(knownHosts)\nLogLevel ERROR\n".write(toFile: config, atomically: true, encoding: .utf8)
         let local = SSH(configFile: config, script: ssh.script)
@@ -284,7 +284,7 @@ struct ServerTests {
         #expect(await logsIn())
 
         // The reinstall, as the Mac sees it. The app also gets here when the server was never removed in it.
-        let newKey = folder.appending(path: "new_host_key").path()
+        let newKey = folder.appending(path: "new_host_key").path(percentEncoded: false)
         _ = try await Command.run("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", newKey])
         let publicKey = try String(contentsOfFile: newKey + ".pub", encoding: .utf8).split(separator: " ").prefix(2).joined(separator: " ")
         try "[127.0.0.1]:\(port) \(publicKey)\n".write(toFile: knownHosts, atomically: true, encoding: .utf8)

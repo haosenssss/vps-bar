@@ -78,7 +78,7 @@ struct SSH: Sendable {
     }
 
     func download(_ path: String, from name: String, to file: URL) async throws {
-        FileManager.default.createFile(atPath: file.path(), contents: nil, attributes: [.posixPermissions: 0o600])
+        FileManager.default.createFile(atPath: file.path(percentEncoded: false), contents: nil, attributes: [.posixPermissions: 0o600])
         try await transfer(name, "cat \(Self.quoted(path))", outputFile: file)
     }
 
