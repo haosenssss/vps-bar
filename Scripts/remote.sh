@@ -404,3 +404,14 @@ remove_agent() {
   rm -rf "$AGENT_DIR" "$AGENT_CONF" /var/lib/beszel-agent
   userdel beszel-agent 2>/dev/null || true
 }
+
+# Takes the app's own key off the server. Prints "kept" instead when root could then no longer log in with a password.
+remove_app_key() {
+  require_key "$PUBLIC_KEY"
+  local file=/root/.ssh/authorized_keys settings rest
+  settings=$("$(command -v sshd || echo /usr/sbin/sshd)" -T 2>/dev/null) || { echo kept; return; }
+  grep -qx 'permitrootlogin yes' <<<"$settings" && grep -qE '^(passwordauthentication|kbdinteractiveauthentication) yes$' <<<"$settings" || { echo kept; return; }
+  [ -f "$file" ] || return 0
+  rest=$(awk -v key="${PUBLIC_KEY#ssh-ed25519 }" '{ for (i = 1; i <= NF; i++) if ($i == key) next } 1' "$file")
+  printf '%s' "${rest:+$rest$'\n'}" >"$file"
+}

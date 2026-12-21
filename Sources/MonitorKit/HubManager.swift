@@ -123,16 +123,23 @@ struct HubManager: Sendable {
     }
 
     /// Ends the access first, so a server that is switched off can be removed too.
-    /// Returns why the agent could not be uninstalled, or nil when everything is gone.
-    func remove(_ host: MonitoredHost, hub: String, client: BeszelClient) async throws -> String? {
+    /// Returns why the agent could not be uninstalled, and whether the app's key had to stay on the server.
+    func remove(_ host: MonitoredHost, hub: String, client: BeszelClient) async throws -> (leftover: String?, keptKey: Bool) {
         try await ssh.call("revoke_host", on: hub, ["NAME": host.name])
         try await client.delete(hostID: host.id)
+        let leftover: String?
         do {
             try await ssh.call("remove_agent", on: host.name)
-            return nil
+            leftover = nil
         } catch HubError.message(let reason) {
-            return reason
+            leftover = reason
         }
+        // The app reaches the hub through its entry.
+        guard host.name != hub else { return (leftover, false) }
+        // A server that could not be reached keeps the key, it may be gone or reinstalled anyway.
+        let keptKey = leftover == nil ? try await !ssh.takeOwnKeyOff(host.name) : false
+        if !keptKey { try await ssh.forget(host.name) }
+        return (leftover, keptKey)
     }
 }
 

@@ -163,10 +163,14 @@ final class HubController {
     private func enroll(name: String, address: String, port: String, password: String) async throws {
         guard let server = NewServer(name: name, address: address, port: port) else { throw HubError.message(strings().badNameOrAddress) }
         if try manager.ssh.isConfigured(name) {
-            // A second attempt after SSH already worked the first time.
+            // Left from an earlier attempt, or written by hand.
             let known = try await manager.ssh.address(of: name)
             guard known.hostname == server.hostname, known.port == server.port else { throw HubError.message(strings().nameTaken(name)) }
-            return
+            if await manager.ssh.logsIn(name) { return }
+            // Reinstalled since: the old host key and the lost key are in the way. An entry written by hand is the user's to fix.
+            guard !password.isEmpty else { throw HubError.message(strings().passwordNeeded) }
+            try await manager.ssh.forget(name)
+            guard try !manager.ssh.isConfigured(name) else { throw HubError.message(strings().sshEntryBroken(name)) }
         }
         guard !password.isEmpty else { throw HubError.message(strings().passwordNeeded) }
         guard let askpass = Bundle.main.path(forResource: "askpass", ofType: "sh") else { throw HubError.message("askpass.sh is missing from the app") }
@@ -235,13 +239,14 @@ final class HubController {
             guard let client, let hub else { return }
             // A server that stays dead must still be removable.
             try? await removeAbandonedHub(on: host.name)
-            let leftover = try await manager.remove(host, hub: hub, client: client)
+            let (leftover, keptKey) = try await manager.remove(host, hub: hub, client: client)
             lostHosts.remove(host.name)
             pingHosts.remove(host.name)
             visitedHosts.remove(host.name)
             countries[host.name] = nil
             await store.refresh()
             if let leftover { throw HubError.message(strings().agentLeftBehind(leftover)) }
+            if keptKey { throw HubError.message(strings().keyKept) }
         }
     }
 

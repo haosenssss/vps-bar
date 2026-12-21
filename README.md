@@ -28,6 +28,7 @@ You need macOS 14 or later, and servers with root access over SSH that run Linux
 <summary>On your Mac</summary>
 
 - A new key `~/.ssh/<name>_ed25519` and an entry in `~/.ssh/config`, when you add a server with a password. If `ssh <name>` already works, the name is enough and nothing is added.
+- **Remove** takes that entry away again, the server's line in `~/.ssh/known_hosts` and the key on the server, so the server can be added again after a reinstall. If the server no longer accepts the root password, the key and the entry stay, or you would be locked out. Entries you wrote or changed yourself stay too, and the key file on your Mac.
 - The hub password, in the keychain.
 - Daily backups in `~/Library/Application Support/VPS Bar/Backups`. **They contain the hub's keys and your Telegram token, so do not share them.**
 

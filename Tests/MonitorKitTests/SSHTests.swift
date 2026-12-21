@@ -60,3 +60,38 @@ import Testing
         await #expect(throws: HubError.self) { try await Telegram.address(botToken: token) }
     }
 }
+
+@Test func removingAServerForgetsOnlyWhatTheAppAdded() async throws {
+    let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let dir = folder.path(), knownHosts = "\(dir)/known_hosts"
+    _ = try await Command.run("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", "\(dir)/host"])
+    let hostKey = try String(contentsOfFile: "\(dir)/host.pub", encoding: .utf8).split(separator: " ").prefix(2).joined(separator: " ")
+    func added(_ name: String, _ hostname: String, _ port: String) -> String {
+        "\nHost \(name)\n  HostName \(hostname)\n  Port \(port)\n  User root\n  IdentityFile \(dir)/\(name)_ed25519\n  IdentitiesOnly yes\n"
+    }
+    let byHand = "UserKnownHostsFile \(knownHosts)\nHost paris\n  HostName 192.0.2.1\n  User root\n  ServerAliveInterval 30\n"
+    let box = "Host box\n  HostName 203.0.113.30\n"
+    let config = byHand + added("oslo", "203.0.113.10", "22") + added("Tokyo", "VPS.example.com", "2222") + added("PORTland", "203.0.113.30", "22") + "\n" + box
+    try config.write(toFile: "\(dir)/config", atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: "\(dir)/config")
+    try ["192.0.2.1", "203.0.113.10", "[vps.example.com]:2222", "203.0.113.30"].map { "\($0) \(hostKey)\n" }.joined().write(toFile: knownHosts, atomically: true, encoding: .utf8)
+    let ssh = SSH(configFile: "\(dir)/config")
+    func knows(_ host: String) async throws -> Bool { try await Command.run("/usr/bin/ssh-keygen", ["-F", host, "-f", knownHosts]).status == 0 }
+
+    try await ssh.forget("paris")
+    try await ssh.forget("nowhere")
+    #expect(try String(contentsOfFile: "\(dir)/config", encoding: .utf8) == config, "entries written by hand stay")
+    #expect(try await knows("192.0.2.1"))
+
+    try await ssh.forget("oslo")
+    try await ssh.forget("Tokyo")
+    try await ssh.forget("PORTland")
+    #expect(try String(contentsOfFile: "\(dir)/config", encoding: .utf8) == byHand + "\n" + box)
+    #expect(try FileManager.default.attributesOfItem(atPath: "\(dir)/config")[.posixPermissions] as? Int == 0o600)
+    #expect(try await !knows("203.0.113.10"))
+    #expect(try await !knows("[vps.example.com]:2222"))
+    #expect(try await knows("203.0.113.30"), "box still needs it")
+    #expect(try await knows("192.0.2.1"))
+}

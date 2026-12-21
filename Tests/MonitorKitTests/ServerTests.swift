@@ -51,7 +51,7 @@ struct ServerTests {
         #expect(try await client.notificationAddresses().isEmpty)
 
         let host = try #require(hosts.first { $0.name == "host-test" })
-        #expect(try await manager.remove(host, hub: "hub-test", client: client) == nil)
+        #expect(try await manager.remove(host, hub: "hub-test", client: client) == (nil, false))
         #expect(try await client.hosts().map(\.name) == ["hub-test"])
         #expect(try await shell("ls -d /opt/beszel* /etc/beszel* /var/lib/beszel* /etc/systemd/system/beszel* 2>/dev/null; id beszel-agent", on: "host-test").output == "")
         #expect(try await shell("cat /etc/beszel/tunnel_keys", on: "hub-test").output == "")
@@ -134,7 +134,7 @@ struct ServerTests {
         let (tunnel, client) = connect(hub, password)
         let host = try #require(try await client.hosts().first { $0.name == "alpine-test" })
         #expect(host.status == .up)
-        #expect(try await HubManager(ssh: ssh).remove(host, hub: hub, client: client) == nil)
+        #expect(try await HubManager(ssh: ssh).remove(host, hub: hub, client: client) == (nil, false))
         #expect(try await shell("ls -d /opt/beszel* /etc/beszel* /var/lib/beszel* /etc/init.d/beszel* /etc/runlevels/*/beszel* 2>/dev/null; id beszel-agent; pidof beszel-agent ssh", on: "alpine-test").output == "")
         await tunnel.close()
     }
@@ -263,6 +263,55 @@ struct ServerTests {
         #expect(try await ssh.address(of: server.name) == SSHAddress(user: "root", hostname: "127.0.0.1", port: server.port))
         #expect(try await shell("hostname", on: server.name).output == container)
         #expect(try String(contentsOfFile: ssh.configPath, encoding: .utf8).hasPrefix(config))
+    }
+
+    /// After a reinstall the server has a new host key and no longer knows the app's key, which blocked adding it again.
+    @Test func reinstalledServerCanBeAddedAgainAfterItWasRemoved() async throws {
+        let published = try await Command.run("/usr/local/bin/docker", ["port", "host-test", "2222"]).output
+        let port = try #require(published.split(separator: ":").last.map(String.init))
+        let server = try #require(NewServer(name: "again", address: "127.0.0.1", port: port))
+        let askpass = URL(filePath: #filePath).appending(path: "../../../Scripts/askpass.sh").standardized.path()
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let config = folder.appending(path: "config").path(), knownHosts = folder.appending(path: "known_hosts").path()
+        // Unlike the other tests, host keys are checked here.
+        try "UserKnownHostsFile \(knownHosts)\nLogLevel ERROR\n".write(toFile: config, atomically: true, encoding: .utf8)
+        let local = SSH(configFile: config, script: ssh.script)
+        func logsIn() async -> Bool { await local.logsIn("again") }
+
+        try await local.enroll(server, password: "Throwaway pass\"word", askpass: askpass)
+        #expect(await logsIn())
+
+        // The reinstall, as the Mac sees it. The app also gets here when the server was never removed in it.
+        let newKey = folder.appending(path: "new_host_key").path()
+        _ = try await Command.run("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", newKey])
+        let publicKey = try String(contentsOfFile: newKey + ".pub", encoding: .utf8).split(separator: " ").prefix(2).joined(separator: " ")
+        try "[127.0.0.1]:\(port) \(publicKey)\n".write(toFile: knownHosts, atomically: true, encoding: .utf8)
+        #expect(try await shell("sed -i '/ again$/d' /root/.ssh/authorized_keys", on: "host-test").status == 0)
+        #expect(await !logsIn())
+
+        // Under another name, the old host key at the address must not keep the password from being sent.
+        let renamed = try #require(NewServer(name: "again2", address: "127.0.0.1", port: port))
+        try await local.enroll(renamed, password: "Throwaway pass\"word", askpass: askpass)
+        #expect(await local.logsIn("again2"))
+
+        // Under the same name, the app takes back its old entry first. The host key stays, again2 needs it.
+        #expect(await !logsIn())
+        try await local.forget("again")
+        #expect(try !local.isConfigured("again"))
+        try await local.enroll(server, password: "Throwaway pass\"word", askpass: askpass)
+        #expect(await logsIn())
+
+        // Removing takes the app's key off the server, unless root could not log in with a password afterwards.
+        let passwordOff = "/etc/ssh/sshd_config.d/00-password-off.conf"
+        #expect(try await shell("printf 'PasswordAuthentication no\\nKbdInteractiveAuthentication no\\n' > \(passwordOff)", on: "host-test").status == 0)
+        #expect(try await !local.takeOwnKeyOff("again"))
+        #expect(await logsIn())
+        #expect(try await shell("rm \(passwordOff)", on: "host-test").status == 0)
+        #expect(try await local.takeOwnKeyOff("again"))
+        #expect(await !logsIn())
+        #expect(try await shell("true", on: "host-test").status == 0, "other keys stay")
     }
 
     @Test func failedAttemptLeavesNothingBehind() async throws {

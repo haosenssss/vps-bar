@@ -40,14 +40,24 @@ struct SSH: Sendable {
     }
 
     func address(of name: String) async throws -> SSHAddress {
-        let result = try await Command.run("/usr/bin/ssh", configArguments + ["-G", "--", name])
+        let settings = try await settings(of: name)
+        return SSHAddress(user: settings["user"] ?? "", hostname: settings["hostname"] ?? name, port: settings["port"] ?? "22")
+    }
+
+    /// What ssh would use for a name. Host names come back in lower case.
+    func settings(of name: String, port: String? = nil) async throws -> [String: String] {
+        let result = try await Command.run("/usr/bin/ssh", configArguments + ["-G"] + (port.map { ["-p", $0] } ?? []) + ["--", name])
         guard result.status == 0 else { throw HubError.message(result.errors) }
-        let settings = Dictionary(
+        return Dictionary(
             result.output.split(whereSeparator: \.isNewline).map { line in
                 let parts = line.split(separator: " ", maxSplits: 1)
                 return (String(parts[0]), parts.count > 1 ? String(parts[1]) : "")
             }, uniquingKeysWith: { first, _ in first })
-        return SSHAddress(user: settings["user"] ?? "", hostname: settings["hostname"] ?? name, port: settings["port"] ?? "22")
+    }
+
+    /// Whether the server still takes the key from the config, it does not after a reinstall.
+    func logsIn(_ name: String) async -> Bool {
+        (try? await Command.run("/usr/bin/ssh", configArguments + Self.options + ["--", name, "true"]))?.status == 0
     }
 
     /// Alpine comes without bash.

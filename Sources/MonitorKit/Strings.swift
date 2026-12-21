@@ -130,9 +130,11 @@ struct Strings {
     var rootPassword: String { pick("Root password", "root 密码") }
     var badNameOrAddress: String { pick("Use letters, digits, dots and dashes for the name, an IP address or host name, and a port from 1 to 65535", "名字只能用字母、数字、点和横线。地址填 IP 或域名，端口填 1 到 65535") }
     func nameTaken(_ name: String) -> String { pick("\(name) is already another server in your SSH config", "SSH 配置里的 \(name) 已经是另一台服务器") }
+    func sshEntryBroken(_ name: String) -> String { pick("ssh \(name) no longer works, maybe the server was reinstalled. Fix or delete its entry in ~/.ssh/config, then try again.", "ssh \(name) 已经连不上了，可能是服务器重装过。请修改或删掉 ~/.ssh/config 里它的配置，再试一次。") }
     var passwordNeeded: String { pick("Enter the root password to set up this server", "请填写 root 密码，用来设置这台服务器") }
     func removeQuestion(_ name: String) -> String { pick("Remove \(name)?", "移除 \(name)？") }
-    var removeHelp: String { pick("Its history is deleted and the agent is uninstalled from the server.", "它的历史数据会被删除，服务器上的采集程序也会卸载。") }
+    var removeHelp: String { pick("Its history is deleted, the agent is uninstalled, and the SSH entry and key VPS Bar added for it are removed.", "它的历史数据会被删除，服务器上的采集程序会卸载，VPS Bar 为它添加的 SSH 配置和密钥也会删掉。") }
+    var keyKept: String { pick("Removed. Its SSH key and entry stay, because the server does not let root log in with a password and you would be locked out.", "已移除。它的 SSH 密钥和配置保留了：这台服务器不允许 root 用密码登录，删掉的话你就登不上了。") }
     func agentLeftBehind(_ reason: String) -> String { pick("Removed, but its agent could not be uninstalled. \(reason)", "已移除，但服务器上的采集程序没能卸载。\(reason)") }
     var passwordMissing: String { pick("The hub password is missing from the keychain", "钥匙串里找不到主程序的密码") }
     func unexpectedAnswer(_ status: Int) -> String { pick("The hub answered with status \(status)", "主程序返回了状态码 \(status)") }
